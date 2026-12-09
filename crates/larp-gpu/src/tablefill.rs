@@ -255,13 +255,24 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+thread_local! {
+    /// bandaid: the last persistent-table answer (handle, index+1; 0: none). The set
+    /// is read once into an immutable `Persistent`, so the answer never changes.
+    static AT_CACHE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// bandaid (`crate::defer`): the index of the persistent table that begins at `table`.
 pub(crate) fn persistent_at(table: u64) -> Option<u32> {
     let p = persistent()?;
-    if table < p.low || table >= p.high {
-        return None;
+    if let Ok(Some(hit)) = AT_CACHE.try_with(|c| {
+        let (h, r) = c.get();
+        (h == table && h != 0).then_some(r)
+    }) {
+        return if hit == 0 { None } else { Some((hit - 1) as u32) };
     }
-    p.at(table)
+    let found = if table < p.low || table >= p.high { None } else { p.at(table) };
+    let _ = AT_CACHE.try_with(|c| c.set((table, found.map_or(0, |i| u64::from(i) + 1))));
+    found
 }
 
 /// bandaid (`crate::defer`): `f` for each persistent table the view descriptors
