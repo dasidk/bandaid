@@ -52,6 +52,38 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+pub use mouse::ControlsMode;
+
+/// What `LARP_CONTROLS` asks for: the keyboard and mouse (`mnk`), a pad
+/// alone (`pad`), or whichever presses something (`auto`).
+pub fn controls_mode() -> ControlsMode {
+    mouse::controls_mode()
+}
+
+/// The keys the keyboard and mouse bind to each pad control, first choice
+/// first, for the key-cap button prompts (`LARP_PROMPTS=keys`): from
+/// `bindings.ini` when it is in charge (`LARP_MNK_BINDINGS`), else from
+/// `controls.ini` or its defaults. Empty with `LARP_CONTROLS=pad`.
+pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    if controls_mode() == ControlsMode::Pad {
+        Vec::new()
+    } else if mnk::enabled() {
+        mnk::prompt_keys()
+    } else {
+        mouse::prompt_keys()
+    }
+}
+
+/// Whether an XInput (Xbox) pad is connected in any of the four slots.
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
 /// Places the DualSense adaptive-trigger hook (unless `LARP_DS_TRIGGERS=0` or `LARP_DUALSENSE=0`); a DualSense
 /// connected at the start or later gets the title's effects.
 pub fn install_dualsense_triggers() {
