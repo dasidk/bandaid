@@ -121,6 +121,9 @@ static TAKEN: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// The last [`took`] this thread noted, as `(which, thread, coarse)`: a repeat
+    /// take within the same coarse tick stores nothing the line does not hold.
+    static LAST_TAKEN: std::cell::Cell<(u8, u32, u64)> = const { std::cell::Cell::new((u8::MAX, 0, 0)) };
 }
 
 fn now_ms() -> u64 {
@@ -198,9 +201,16 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
-    s.arg.store(arg, Relaxed);
-    s.since.store(coarse(), Relaxed);
-    s.what.store(what as u32, Relaxed);
+    // bandaid: a note that changes nothing (most in a long wait, within one coarse
+    // tick) rewrites this thread's own line for no reader; store only what changed.
+    if before.0 != what as u32 || before.1 != arg {
+        s.arg.store(arg, Relaxed);
+        s.what.store(what as u32, Relaxed);
+    }
+    let now = coarse();
+    if before.2 != now {
+        s.since.store(now, Relaxed);
+    }
     Noted { before: Some(before), zone }
 }
 
@@ -229,6 +239,15 @@ pub(crate) fn took(which: usize) {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
     let (thread, at) = (u64::from(thread_id()), coarse());
+    let key = (which as u8, thread as u32, at);
+    // bandaid: this thread already noted exactly this take within this coarse tick;
+    // another thread taking the lock since may hold the note instead (the last-taker
+    // attribution then lags one same-tick handover, which a 100 ms reading cannot
+    // tell apart anyway).
+    if matches!(LAST_TAKEN.try_with(|l| l.get()), Ok(k) if k == key) {
+        return;
+    }
+    let _ = LAST_TAKEN.try_with(|l| l.set(key));
     if TAKER[which][0].load(Relaxed) != thread {
         TAKER[which][0].store(thread, Relaxed);
     }

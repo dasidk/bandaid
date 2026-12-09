@@ -1003,7 +1003,7 @@ fn chain_prio() -> i32 {
 }
 
 /// The level [`title_level`] found last (`i32::MIN`: not yet). Found on a thread of its own (`larp-levels`, below
-/// normal priority, every two seconds; started at the first ask): the threads' snapshot takes milliseconds, which a
+/// normal priority, every twenty seconds; started at the first ask): the threads' snapshot takes milliseconds, which a
 /// chain thread must not spend (done on the asking thread it made a 40-80 ms frame every two seconds).
 static LEVEL_FOUND: AtomicI32 = AtomicI32::new(i32::MIN);
 
@@ -1015,14 +1015,14 @@ fn title_level_cached() -> i32 {
             unsafe { SetThreadPriority(GetCurrentThread(), -1) };
             loop {
                 LEVEL_FOUND.store(title_level(), Relaxed);
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::thread::sleep(std::time::Duration::from_secs(20));
             }
         });
     });
     LEVEL_FOUND.load(Relaxed).max(0)
 }
 
-/// With `LARP_LOCK_BOOST=1`: the level a lock's holder is raised to, found anew at most every two seconds
+/// With `LARP_LOCK_BOOST=1`: the level a lock's holder is raised to, found anew at most every twenty seconds
 /// (called by the chain's threads: the heap pass, a making of pieces).
 pub(crate) fn refresh_levels() {
     if larp_tracy::locks::boost_on() || spill_on() {

@@ -155,6 +155,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
@@ -372,12 +373,21 @@ mod sampler {
         if !DUE.swap(false, Ordering::AcqRel) {
             return;
         }
-        let held = lock();
-        if TOGGLES.load(Ordering::Acquire) % 2 == 0 {
-            return;
-        }
-        if let Some(s) = held.as_ref() {
-            super::super::show_in_corner(s.panel());
+        // bandaid: made from a copy, without the sampler's lock (its making sorts and
+        // asks the OS and the card, which a present landing behind it stood for);
+        // shown only if still shown once made, as under the lock before.
+        let snapshot = {
+            let held = lock();
+            if TOGGLES.load(Ordering::Acquire) % 2 == 0 {
+                return;
+            }
+            held.as_ref().cloned()
+        };
+        if let Some(s) = snapshot {
+            let panel = s.panel();
+            if TOGGLES.load(Ordering::Acquire) % 2 == 1 {
+                super::super::show_in_corner(panel);
+            }
         }
     }
 
