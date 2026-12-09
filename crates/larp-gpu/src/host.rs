@@ -12070,6 +12070,24 @@ impl HostList {
         first
     }
 
+    /// bandaid: [`hold_copy`](Self::hold_copy) for many copies under one hold of
+    /// the deferred lock (the heap pass's only-held spans): each copy's lately
+    /// slot and `copies_held` entry are exactly as `hold_copy` leaves them.
+    pub(crate) fn hold_copies(&self, shadows: &[&std::sync::Arc<crate::shadow::Shadow>]) {
+        let mut deferred = self.deferred();
+        for shadow in shadows {
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            let lately = &self.held_lately[(copy >> 6) % held_lately_places()];
+            if lately.load(Ordering::Relaxed) == copy {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(v) = deferred.copies_held.entry(copy) {
+                v.insert((*shadow).clone());
+            }
+            lately.store(copy, Ordering::Relaxed);
+        }
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
