@@ -1795,15 +1795,18 @@ impl std::ops::Deref for Source {
 //
 // A request read beside its destination (a plain request's bounce, a compressed request's source, the zlib stage
 // before BCPack) read into a buffer made for it, zeroed, and freed after: a large one fresh pages from the system
-// each time, each page faulted in and zeroed by the kernel. `LARP_DSTORAGE_SCRATCH=1` (off by default) keeps up to
-// two such buffers a storage thread, each of up to 2 MiB (at most 64 MiB over 16 threads), and reads into them
-// again. Every byte read from one is written first (a read fills its buffer whole or fails; an inflate's buffer is
-// cut to the bytes it wrote), so a kept buffer is not zeroed again, only what it grows by.
+// each time, each page faulted in and zeroed by the kernel. `LARP_DSTORAGE_SCRATCH=1` (off by default) keeps
+// spare buffers a storage thread (bounded in total by `SCRATCH_BUDGET` a thread, not by one buffer's size, so a
+// large request reuses room instead of faulting fresh pages), and reads into them again. Every byte read from
+// one is written first (a read fills its buffer whole or fails; an inflate's buffer is cut to the bytes it
+// wrote), so a kept buffer is not zeroed again, only what it grows by; a fresh one is likewise only reserved.
 
-/// The most a kept buffer may hold.
-const SCRATCH_KEEP: usize = 2 << 20;
+/// The most a kept buffer may hold (one request's room).
+const SCRATCH_KEEP: usize = 16 << 20;
 /// Kept buffers a thread.
-const SCRATCH_SPARES: usize = 2;
+const SCRATCH_SPARES: usize = 4;
+/// The most a thread's kept buffers may hold together.
+const SCRATCH_BUDGET: usize = 16 << 20;
 
 /// `LARP_DSTORAGE_SCRATCH=1`, read once.
 fn scratch_on() -> bool {
@@ -1830,24 +1833,38 @@ struct Scratch(Vec<u8>);
 impl Scratch {
     /// `size` bytes. Those of a kept buffer hold what it held last: the caller writes them before reading them.
     fn sized(size: usize) -> Self {
-        if !scratch_on() || size > SCRATCH_KEEP {
+        if !scratch_on() {
             return Self(vec![0; size]);
         }
-        let mut bytes = SPARES.with(|s| s.borrow_mut().pop()).unwrap_or_default();
-        bytes.resize(size, 0);
+        // bandaid: a kept buffer that fits, else fresh room reserved (not zeroed:
+        // the caller writes every byte it reads, above).
+        let mut bytes = SPARES
+            .with(|s| {
+                let mut s = s.borrow_mut();
+                s.iter().position(|b| b.capacity() >= size).map(|i| s.swap_remove(i))
+            })
+            .unwrap_or_default();
+        bytes.clear();
+        if bytes.capacity() < size {
+            bytes.reserve_exact(size);
+        }
+        // SAFETY: capacity covers `size`; every caller writes the bytes it reads
+        // before reading them (a read fills its buffer whole or fails).
+        unsafe { bytes.set_len(size) };
         Self(bytes)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if !scratch_on() || self.0.capacity() > SCRATCH_KEEP || self.0.capacity() == 0 {
+        if !scratch_on() || self.0.capacity() == 0 {
             return;
         }
         let bytes = std::mem::take(&mut self.0);
         SPARES.with(|s| {
             let mut s = s.borrow_mut();
-            if s.len() < SCRATCH_SPARES {
+            let retained: usize = s.iter().map(|b| b.capacity()).sum();
+            if s.len() < SCRATCH_SPARES && retained + bytes.capacity() <= SCRATCH_BUDGET {
                 s.push(bytes);
             }
         });

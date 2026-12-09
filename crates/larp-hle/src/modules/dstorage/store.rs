@@ -107,6 +107,9 @@ struct Store {
     index: RwLock<HashMap<u64, Loc>>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
+    /// bandaid (`LARP_DSTORAGE_STORE_CRC_ONCE=1`): record offsets whose CRC already
+    /// checked this run; a hit on one skips the CRC (the head still checks).
+    verified: RwLock<std::collections::HashSet<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,6 +153,7 @@ pub(crate) fn open(dir: PathBuf) {
         index: RwLock::new(HashMap::new()),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
+        verified: RwLock::new(std::collections::HashSet::new()),
     };
     if STORE.set(store).is_err() {
         return;
@@ -490,6 +494,40 @@ impl Stored {
     }
 }
 
+thread_local! {
+    /// bandaid: a thread's spare record buffers, returned by `Stored`'s drop, so a
+    /// hit faults no fresh zeroed pages (the read fills the record whole or fails).
+    static RECORD_SPARES: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A record buffer of `len` bytes of room, contents unspecified: the read that
+/// follows fills it whole or the check fails and it is dropped unpooled.
+fn take_record(len: usize) -> Vec<u8> {
+    let mut v = RECORD_SPARES.with(|s| s.borrow_mut().pop()).unwrap_or_default();
+    v.clear();
+    if v.capacity() < len {
+        v.reserve_exact(len);
+    }
+    // SAFETY: capacity covers `len`; the caller fills the whole record before
+    // any of it is read (a short read fails the check and drops the buffer).
+    unsafe { v.set_len(len) };
+    v
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        let record = std::mem::take(&mut self.record);
+        if record.capacity() <= 16 << 20 {
+            RECORD_SPARES.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.len() < 2 {
+                    s.push(record);
+                }
+            });
+        }
+    }
+}
+
 /// Why a stored result was not served: this thread has no handle on the
 /// data file, or the record did not check (dropped from the index).
 enum Unread {
@@ -594,13 +632,33 @@ impl Wanted<'_> {
             && head[RECORD_HEAD..] == *self.file.path.as_bytes()
     }
 
+    /// bandaid (`LARP_DSTORAGE_STORE_CRC_ONCE=1`): whether the record's CRC checks,
+    /// remembering the check per record offset for the run. The writer appends data
+    /// before index and publishes after (load revalidates the index and truncates
+    /// torn tails), so what changed after a first verified hit is external mutation
+    /// of a share-read file, which no per-hit CRC was there to catch anyway.
+    fn crc_ok(&self, store: &Store, loc: Loc, bytes: &[u8]) -> bool {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let once = *ONCE.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_CRC_ONCE").is_ok_and(|v| v.trim() == "1"));
+        if once && store.verified.read().unwrap_or_else(|e| e.into_inner()).contains(&loc.offset) {
+            return true;
+        }
+        if zlib_rs::crc32::crc32(0, bytes) != loc.crc {
+            return false;
+        }
+        if once {
+            store.verified.write().unwrap_or_else(|e| e.into_inner()).insert(loc.offset);
+        }
+        true
+    }
+
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
-        let mut record = vec![0u8; loc.record_len() as usize];
+        let mut record = take_record(loc.record_len() as usize);
         let read = Self::with_reader(store, |f| read_all_at(f, &mut record, loc.offset).is_ok()).ok_or(Unread::NoReader)?;
         let start = RECORD_HEAD + loc.path_len as usize;
-        let ok = read && self.head_is_mine(&record[..start], loc) && zlib_rs::crc32::crc32(0, &record[start..]) == loc.crc;
+        let ok = read && self.head_is_mine(&record[..start], loc) && self.crc_ok(store, loc, &record[start..]);
         if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
     }
 
@@ -614,7 +672,7 @@ impl Wanted<'_> {
             read_all_at(f, &mut head, loc.offset).is_ok() && read_all_at(f, out, body).is_ok()
         })
         .ok_or(Unread::NoReader)?;
-        let ok = read && self.head_is_mine(&head, loc) && zlib_rs::crc32::crc32(0, out) == loc.crc;
+        let ok = read && self.head_is_mine(&head, loc) && self.crc_ok(store, loc, out);
         if ok { Ok(n) } else { Err(Unread::Bad) }
     }
 
