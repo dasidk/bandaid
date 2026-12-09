@@ -3075,11 +3075,30 @@ fn groups_note_bytes(count: u32, groups: *const u8) -> usize {
     bytes
 }
 
+thread_local! {
+    /// bandaid: draws counted per thread, flushed to `DRAWS` every 256 (the frame
+    /// line's figure lags by under 256 a thread).
+    static DRAWS_LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn count_draw() {
     if crate::defer::replaying() {
         return;
     }
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match DRAWS_LOCAL.try_with(|c| {
+        let n = c.get() + 1;
+        if n >= 256 {
+            DRAWS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            c.set(0);
+        } else {
+            c.set(n);
+        }
+    }) {
+        Ok(()) => {}
+        Err(_) => {
+            DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 

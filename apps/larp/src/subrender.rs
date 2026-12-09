@@ -109,15 +109,49 @@ impl Live {
 /// title clears a record it allocates, and so are they then.
 static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
 
+thread_local! {
+    /// bandaid: the last cells seen, per bucket. Cells are leaked and never freed
+    /// (`track_made` zeroes them in place), so a cached pointer stays valid and
+    /// coherent for the run; a hit saves the read lock and the hash probe.
+    static TRACK_CACHE: std::cell::Cell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); 4]> =
+        const { std::cell::Cell::new([(0, std::ptr::null()); 4]) };
+    /// The last shadow view resolved, by its key: the 32 bytes are still copied
+    /// fresh at every use below, only the address lookup is cached.
+    static SHADOW_CACHE: std::cell::Cell<Option<((usize, usize, usize), usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
+    let bucket = (entry >> 4) & 3;
+    if let Some(cells) = TRACK_CACHE
+        .try_with(|c| {
+            let v = c.get();
+            (v[bucket].0 == entry && !v[bucket].1.is_null()).then_some(v[bucket].1)
+        })
+        .ok()
+        .flatten()
+    {
+        // SAFETY: cells from `Box::leak` below; never freed, re-zeroed in place.
+        return unsafe { &(*cells)[at] as *const std::sync::atomic::AtomicU64 };
+    }
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+        let cells = *cells;
+        let _ = TRACK_CACHE.try_with(|c| {
+            let mut v = c.get();
+            v[bucket] = (entry, cells);
+            c.set(v);
+        });
         return &cells[at];
     }
     let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let _ = TRACK_CACHE.try_with(|c| {
+        let mut v = c.get();
+        v[bucket] = (entry, cells);
+        c.set(v);
+    });
     &cells[at]
 }
 
@@ -147,11 +181,18 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    // bandaid: the last resolved view address (leaked, never freed); the copy
+    // below still happens at every use, so freshness is as before.
+    let cached = SHADOW_CACHE
+        .try_with(|c| c.get().filter(|(k, _)| *k == key).map(|(_, v)| v))
+        .ok()
+        .flatten();
+    let known = cached.or_else(|| SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied()));
     let view = known.unwrap_or_else(|| {
         let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
         *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
+    let _ = SHADOW_CACHE.try_with(|c| c.set(Some((key, view))));
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);

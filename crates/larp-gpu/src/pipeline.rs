@@ -565,7 +565,11 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // bandaid: an atomic load first: the swap's RMW on the pipeline's line, taken
+    // at every bind forever, is only paid until the first bind.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();

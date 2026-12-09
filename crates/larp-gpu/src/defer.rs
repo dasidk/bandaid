@@ -113,6 +113,9 @@ pub(crate) struct Notes {
     pub(crate) clears: Vec<Clear>,
     /// Pipelines held until the notes have run.
     pub(crate) pins: Vec<usize>,
+    /// The last pipeline pinned in this batch (0: none): one hold per pipeline
+    /// per batch suffices, the refs are released only when the notes have run.
+    last_pin: usize,
     /// Draws written down since the list's reset or its last cut ([`cut`]).
     pub(crate) draws: u32,
     /// The persistent tables bound now (`crate::tablefill`): graphics or compute, root slot,
@@ -139,6 +142,7 @@ impl Notes {
         self.rects.clear();
         self.targets.clear();
         self.clears.clear();
+        self.last_pin = 0;
         self.draws = 0;
         self.ran();
         self.bound.clear();
@@ -185,9 +189,12 @@ impl Notes {
 
     /// Holds `pipeline` until the notes have run.
     pub(crate) fn pin(&mut self, pipeline: crate::object::This) -> usize {
-        if !pipeline.is_null() {
+        // bandaid: the same pipeline pinned again in this batch adds no lifetime
+        // (its one hold is released only when the notes have run).
+        if !pipeline.is_null() && pipeline as usize != self.last_pin {
             crate::object::add_ref(pipeline);
             self.pins.push(pipeline as usize);
+            self.last_pin = pipeline as usize;
         }
         pipeline as usize
     }
@@ -674,13 +681,36 @@ const C_HELP_NO_WAIT: usize = 25;
 const C_FRONTED: usize = 26;
 static COUNTS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 
+thread_local! {
+    /// bandaid: slot-write counts batched per thread (flushed every 256 writes, as
+    /// `tablefill::add` batches): the report lags by under 256 a thread.
+    static SLOT_COUNTS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
 /// The title wrote a descriptor slot's record (a view made in it); `again`: the slot named
 /// another view before. Counted.
 #[inline]
 pub(crate) fn slot_written(again: bool) {
-    add(C_SLOT_WRITES, 1);
-    if again {
-        add(C_SLOT_REWRITES, 1);
+    match SLOT_COUNTS.try_with(|c| {
+        let mut v = c.get();
+        v[0] += 1;
+        if again {
+            v[1] += 1;
+        }
+        if v[0] >= 256 {
+            add(C_SLOT_WRITES, v[0]);
+            add(C_SLOT_REWRITES, v[1]);
+            v = [0, 0];
+        }
+        c.set(v);
+    }) {
+        Ok(()) => {}
+        Err(_) => {
+            add(C_SLOT_WRITES, 1);
+            if again {
+                add(C_SLOT_REWRITES, 1);
+            }
+        }
     }
 }
 

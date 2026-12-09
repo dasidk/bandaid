@@ -1101,7 +1101,9 @@ fn written_now(address: usize, len: usize, event: Event) {
             count(at, n);
         };
         if from < to {
-            let clear = lean && !feed.cards_own.iter().any(|&(a, b)| a < to && b > from);
+            // bandaid: with no card-own range met, the outside list is the range whole
+            // whatever the counting mode: no list made for it (the common case).
+            let clear = !feed.cards_own.iter().any(|&(a, b)| a < to && b > from);
             let listed = if clear { Vec::new() } else { outside(from, to, &feed.cards_own) };
             let whole = [(from, to)];
             let pieces: &[(usize, usize)] = if clear { &whole } else { &listed };
