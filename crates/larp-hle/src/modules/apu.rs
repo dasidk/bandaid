@@ -628,11 +628,20 @@ struct PcmScratch(Vec<f32>);
 thread_local!(static PCM: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) });
 
 impl PcmScratch {
-    /// The thread's buffer, `len` zeros (as `vec![0f32; len]` gave).
+    /// The thread's buffer with room for `len` frames, contents unspecified: the
+    /// decode writes every sample it returns a count for, and no reader looks past
+    /// that count, so the `vec![0f32; len]` zeroing the old taking did (a full
+    /// maximum packet, per packet) bought nothing.
     fn take(len: usize) -> PcmScratch {
         let mut v = PCM.take();
         v.clear();
-        v.resize(len, 0.0);
+        if v.capacity() < len {
+            v.reserve_exact(len);
+        }
+        // SAFETY: capacity covers `len`; the one decode this buffer is taken for
+        // overwrites the samples its returned count covers, and the caller keeps
+        // only those (`process`'s slice is bounded by the decoded count).
+        unsafe { v.set_len(len) };
         PcmScratch(v)
     }
 }
@@ -693,7 +702,8 @@ fn process(decoder: &mut Dec, options: u32, command: &Process, result: &mut ApuR
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     // bandaid: the decoded frames in a buffer kept per thread instead of a 46 KB allocation a packet
-    // through the process heap's lock (larpcity 99dfaf281, as larp-dilih 1.2.3 carries it). Zeroed as before.
+    // through the process heap's lock (larpcity 99dfaf281, as larp-dilih 1.2.3 carries it), room
+    // without the zeroing (see [`PcmScratch::take`]).
     let mut pcm = PcmScratch::take(MAX_FRAMES * channels);
     let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm.0) {
         Ok(n) => n,
@@ -1306,12 +1316,15 @@ mod spare_decoders {
     }
 
     #[test]
-    fn the_scratch_is_zeroed_as_a_new_vector() {
-        {
+    fn the_scratch_is_reused_per_thread() {
+        let capacity = {
             let mut s = PcmScratch::take(16);
             s.0.iter_mut().for_each(|v| *v = 1.5);
-        }
+            s.0.capacity()
+        };
         let s = PcmScratch::take(32);
-        assert!(s.0.len() == 32 && s.0.iter().all(|&v| v == 0.0));
+        // Contents are the decoder's to write (see `take`): the contract kept is
+        // the thread's own buffer, grown once and at the asked length.
+        assert!(s.0.len() == 32 && s.0.capacity() >= capacity.max(32));
     }
 }

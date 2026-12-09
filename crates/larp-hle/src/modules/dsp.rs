@@ -151,16 +151,37 @@ pub mod conv {
         }
     }
 
+    /// bandaid (`LARP_DSP_AVX2=0` turns it off): the partitioned MAC with
+    /// AVX2/FMA when the processor has them; the scalar loop otherwise (per-bin
+    /// partition order unchanged either way, FMA contraction only).
+    fn dsp_avx2() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            let on = std::env::var("LARP_DSP_AVX2").map_or(true, |v| v.trim() != "0")
+                && std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let on = false;
+            if on {
+                tracing::info!("dsp: reverb convolution accumulates with AVX2/FMA (LARP_DSP_AVX2=0 turns it off)");
+            }
+            on
+        })
+    }
+
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
+        /// The response's partitions, `N` floats each: bins' real halves, then
+        /// their imaginary halves (deinterleaved from the asset's layout in `new`).
         ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
+        /// The last `partitions` input spectra, in the same split halves,
         /// the newest at `pos`.
         ring: Vec<f32>,
         pos: usize,
         partitions: usize,
         work: Vec<C>,
-        acc: Vec<C>,
+        acc_re: Vec<f32>,
+        acc_im: Vec<f32>,
     }
 
     impl Convolver {
@@ -171,13 +192,25 @@ pub mod conv {
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
-                pos: 0,
-                partitions,
-                work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
+            (partitions > 0).then(|| {
+                // bandaid: the response deinterleaved (real halves, then imaginary),
+                // as the accumulation below reads it in blocks of eight bins.
+                let mut soa = vec![0.0; partitions * N];
+                for k in 0..partitions {
+                    for b in 0..BLOCK {
+                        soa[k * N + b] = ir[k * N + 2 * b];
+                        soa[k * N + BLOCK + b] = ir[k * N + 2 * b + 1];
+                    }
+                }
+                Self {
+                    ir: soa,
+                    ring: vec![0.0; partitions * N],
+                    pos: 0,
+                    partitions,
+                    work: vec![(0.0, 0.0); N],
+                    acc_re: vec![0.0; BLOCK],
+                    acc_im: vec![0.0; BLOCK],
+                }
             })
         }
 
@@ -193,28 +226,33 @@ pub mod conv {
             fft.run(work, false);
             let slot = &mut self.ring[self.pos * N..][..N];
             for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
+                slot[b] = re;
+                slot[BLOCK + b] = im;
             }
 
-            self.acc.fill((0.0, 0.0));
-            for k in 0..self.partitions {
-                let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+            self.acc_re.fill(0.0);
+            self.acc_im.fill(0.0);
+            if dsp_avx2() {
+                #[cfg(target_arch = "x86_64")]
+                mac_avx2(&mut self.acc_re, &mut self.acc_im, &self.ring, &self.ir, self.pos, self.partitions);
+            } else {
+                for k in 0..self.partitions {
+                    let t = (self.pos + self.partitions - k) % self.partitions;
+                    let x = &self.ring[t * N..][..N];
+                    let h = &self.ir[k * N..][..N];
+                    for b in 0..BLOCK {
+                        self.acc_re[b] += x[b] * h[b] - x[BLOCK + b] * h[BLOCK + b];
+                        self.acc_im[b] += x[b] * h[BLOCK + b] + x[BLOCK + b] * h[b];
+                    }
                 }
             }
 
-            work[..BLOCK].copy_from_slice(&self.acc);
+            for b in 0..BLOCK {
+                work[b] = (self.acc_re[b], self.acc_im[b]);
+            }
             work[BLOCK] = (0.0, 0.0);
             for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
+                work[N - b] = (self.acc_re[b], -self.acc_im[b]);
             }
             fft.run(work, true);
 
@@ -225,6 +263,84 @@ pub mod conv {
                 *out = work[BLOCK + i].0 * scale * g;
             }
             self.pos = (self.pos + 1) % self.partitions;
+        }
+
+    }
+
+    /// The partitioned MAC of `process`, eight bins at a time with the
+    /// partitions innermost (each bin's sum keeps the scalar order).
+    /// Caller: `dsp_avx2()` (AVX2+FMA present). A free function so the caller's
+    /// `work` borrow of one field does not stand in the way of the others.
+    #[cfg(target_arch = "x86_64")]
+    fn mac_avx2(acc_re: &mut [f32], acc_im: &mut [f32], ring: &[f32], ir: &[f32], pos: usize, partitions: usize) {
+        use std::arch::x86_64::*;
+        // SAFETY: `dsp_avx2()` checked AVX2+FMA; every slice here is a whole
+        // partition (`N` floats: BLOCK reals then BLOCK imaginaries), and
+        // BLOCK is a multiple of eight, so the last chunk ends at BLOCK.
+        unsafe {
+            for b in (0..BLOCK).step_by(8) {
+                let mut ar = _mm256_loadu_ps(acc_re.as_ptr().add(b));
+                let mut ai = _mm256_loadu_ps(acc_im.as_ptr().add(b));
+                for k in 0..partitions {
+                    let t = (pos + partitions - k) % partitions;
+                    let x = ring.as_ptr().add(t * N);
+                    let h = ir.as_ptr().add(k * N);
+                    let xr = _mm256_loadu_ps(x.add(b));
+                    let xi = _mm256_loadu_ps(x.add(BLOCK + b));
+                    let hr = _mm256_loadu_ps(h.add(b));
+                    let hi = _mm256_loadu_ps(h.add(BLOCK + b));
+                    ar = _mm256_fnmadd_ps(xi, hi, _mm256_fmadd_ps(xr, hr, ar));
+                    ai = _mm256_fmadd_ps(xr, hi, _mm256_fmadd_ps(xi, hr, ai));
+                }
+                _mm256_storeu_ps(acc_re.as_mut_ptr().add(b), ar);
+                _mm256_storeu_ps(acc_im.as_mut_ptr().add(b), ai);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The AVX2 MAC accumulates the same per-bin sums as the scalar loop
+        /// (partitions innermost in both), up to FMA contraction rounding.
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn mac_avx2_matches_scalar() {
+            if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+                return;
+            }
+            let partitions = 3;
+            let mut seed = 0x1234_5678u32;
+            let mut rnd = move || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 16_777_216.0 - 0.5
+            };
+            let ring: Vec<f32> = (0..partitions * N).map(|_| rnd()).collect();
+            let ir: Vec<f32> = (0..partitions * N).map(|_| rnd()).collect();
+            let pos = 1usize;
+            let (mut ar, mut ai) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            mac_avx2(&mut ar, &mut ai, &ring, &ir, pos, partitions);
+            let (mut er, mut ei) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            for k in 0..partitions {
+                let t = (pos + partitions - k) % partitions;
+                let x = &ring[t * N..][..N];
+                let h = &ir[k * N..][..N];
+                for b in 0..BLOCK {
+                    er[b] += x[b] * h[b] - x[BLOCK + b] * h[BLOCK + b];
+                    ei[b] += x[b] * h[BLOCK + b] + x[BLOCK + b] * h[b];
+                }
+            }
+            for b in 0..BLOCK {
+                assert!(
+                    (ar[b] - er[b]).abs() < 1e-4 && (ai[b] - ei[b]).abs() < 1e-4,
+                    "bin {b}: ({}, {}) vs ({}, {})",
+                    ar[b],
+                    ai[b],
+                    er[b],
+                    ei[b]
+                );
+            }
         }
     }
 }

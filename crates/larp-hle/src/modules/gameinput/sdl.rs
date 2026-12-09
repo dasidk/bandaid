@@ -42,7 +42,7 @@ use super::{
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
-const TICK: Duration = Duration::from_millis(1);
+const TICK: Duration = Duration::from_millis(8);
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -396,6 +396,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// When the pads were last listed ([`Self::plug`]): listing is by the second.
+    plugged: Option<Instant>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -415,6 +417,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        plugged: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -440,6 +443,13 @@ impl Thread<'_> {
 
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
+        // bandaid: pads come and go by the second, not by the tick; listing them
+        // (an allocation and a free) at most once a second.
+        let now = Instant::now();
+        if self.plugged.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+            return;
+        }
+        self.plugged = Some(now);
         let Some(listed) = self.api.gamepads() else {
             return;
         };
