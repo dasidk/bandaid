@@ -1829,9 +1829,16 @@ fn wake_decoder() {
                         voice_log(&xma());
                         seam_counts_line();
                         minute_line();
-                        xma().pump(&mut busy);
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        let active = xma().pump(&mut busy);
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono. With no
+                        // voice enabled there is nothing to fill: park until
+                        // `wake_decoder` unparks on an enable or a read, instead of
+                        // scanning every slot 500 times a second forever.
+                        if active == 0 {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
                     }
                 })
                 // larpcity c31480f: a thread that did not start is said; XMA voices stay silent without it.

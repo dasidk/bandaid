@@ -783,6 +783,8 @@ pub struct Hub {
     /// The motor levels the title asked for last and the rumble thread has
     /// not set yet: [`RUMBLE_SET`], the low motor's level << 16, the high's.
     rumble: AtomicU64,
+    /// The rumble thread, parked until [`Self::rumble`] is set.
+    rumble_thread: std::sync::OnceLock<std::thread::Thread>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -815,6 +817,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: AtomicU64::new(0),
+            rumble_thread: std::sync::OnceLock::new(),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -848,13 +851,16 @@ impl Hub {
                 hub.poll();
             }
         });
-        std::thread::spawn(move || {
+        let rumble = std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
                 hub.rumble();
+                // bandaid: parked until a level is set (`set_levels` unparks),
+                // instead of waking 125 times a second to swap a zero.
+                std::thread::park();
             }
         });
+        let _ = hub.rumble_thread.set(rumble.thread().clone());
         hub
     }
 
@@ -1446,6 +1452,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
     device.hub().rumble.store(wanted, Ordering::Relaxed);
+    if let Some(thread) = device.hub().rumble_thread.get() {
+        thread.unpark();
+    }
     stats::rumble(asked.elapsed());
 }
 
@@ -1596,7 +1605,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1862,11 +1871,16 @@ mod host {
                     .collect()
             } else {
                 // No key message yet (no window procedure of ours sees the keys):
-                // every key asked, as before.
+                // one snapshot answers for every key (down now, as the queries'
+                // sign bit did), instead of a query a key.
+                let mut state = [0u8; 256];
+                // SAFETY: room for the 256 key states.
+                if unsafe { GetKeyboardState(state.as_mut_ptr()) } == 0 {
+                    return Vec::new();
+                }
                 (0x08..=0xFE_u8)
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    .filter(|&vk| state[usize::from(vk)] & 0x80 != 0)
                     .collect()
             };
             down.extend(held);
