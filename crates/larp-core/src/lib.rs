@@ -4,9 +4,12 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`pad`]: gamepad controls and the keyboard keys that stand in for them
+//!   (the key-cap button prompts).
 
 pub mod config;
 pub mod logging;
+pub mod pad;
 pub mod policy;
 
 pub use config::Config;

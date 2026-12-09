@@ -56,6 +56,7 @@ $extra = [ordered]@{
     mouse_sensitivity = @{ default = 'default'; values = @('0.1', '0.25', '0.5', '0.75', 'default', '1.25', '1.5', '2', '3'); sets = @{ '0.1' = @('LARP_MOUSE_SENS', '0.1'); '0.25' = @('LARP_MOUSE_SENS', '0.25'); '0.5' = @('LARP_MOUSE_SENS', '0.5'); '0.75' = @('LARP_MOUSE_SENS', '0.75'); '1.25' = @('LARP_MOUSE_SENS', '1.25'); '1.5' = @('LARP_MOUSE_SENS', '1.5'); '2' = @('LARP_MOUSE_SENS', '2'); '3' = @('LARP_MOUSE_SENS', '3') } }
     mouse_invert = @{ default = 'off'; values = @('off', 'on'); sets = @{ 'on' = @('LARP_MOUSE_INVERT_Y', '1') } }
     vehicle_camera = @{ default = 'auto'; values = @('auto', 'off', 'on'); sets = @{ 'off' = @('LARP_VEHICLE_AUTO_CENTER', 'off'); 'on' = @('LARP_VEHICLE_AUTO_CENTER', 'on') } }
+    prompts = @{ default = 'auto'; values = @('auto', 'keys', 'playstation', 'xbox'); sets = @{ 'keys' = @('LARP_PROMPTS', 'keys'); 'playstation' = @('LARP_PROMPTS', 'playstation'); 'xbox' = @('LARP_PROMPTS', 'xbox') } }
     movies = @{ default = 'play'; values = @('play', 'logos', 'all'); sets = @{ 'logos' = @('LARP_SKIP_BINK', '1'); 'all' = @('LARP_SKIP_BINK', 'all') } }
     log_level = @{ default = 'full'; values = @('full', 'warnings'); sets = @{ 'warnings' = @('LARP_LOG', 'warn') } }
 }

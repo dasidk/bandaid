@@ -56,6 +56,16 @@ PlayStation pads (DualShock 4, DualSense, USB or Bluetooth) are found on their
 own; `LARP_DUALSENSE=0` turns that off. A DualSense gets the title's
 adaptive-trigger effects (`LARP_DS_TRIGGERS=0` turns them off).
 
+The game's button prompts are redrawn at the start (`prompts` in `options.ini`,
+`LARP_PROMPTS`; also in the launcher): `keys` shows each button as a key cap of
+the key `controls.ini` (or `bindings.ini`) binds to it, `playstation` as a
+PlayStation pad's symbols, `xbox` leaves the game's own. `auto`, the default,
+shows key caps with the keyboard and mouse (`LARP_CONTROLS=mnk`) or no pad,
+PlayStation symbols with a DualSense or DualShock 4, else the Xbox buttons.
+The prompts are read once: a rebinding shows at the next start. They need the
+game build larp's prompts know (`build  Xbox Series master` at the top of
+`logs\play.log`); another keeps the game's own.
+
 ## Optional features (off; add a line to the switches in `scripts\launch.ps1` to turn one on)
 
 | Switch | What it does |
@@ -345,6 +355,10 @@ Also on by default, each with a way to turn it off:
   gamingwithhomie's.
 - **FrancescoGelosoEterea's fork** (marquezini, GPL-3.0): the DualShock 4 and
   DualSense reading and rumble.
+- **[larpcity/larp](https://github.com/larpcity/larp)** (v1.3.0, GPL-3.0-or-later):
+  the key-cap and PlayStation button prompts (`LARP_PROMPTS`: `larp-game`'s
+  `prompts`, the UI movie reader `larp-formats`' `gfx`, `larp-core`'s `pad`,
+  the loader's pointer slots and the hook's offsets for the master build).
 - **jaxe** (GPL-3.0): the in-place copy method (`LARP_INPLACE`).
 - **[Opus](https://opus-codec.org/)** by Xiph.Org and its contributors
   (BSD-3-Clause): libopus 1.5.2, in `third-party/opus-1.5.2`.

@@ -25,8 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering}
 use super::binds::{self, Binds};
 use super::{KeyState, PadState};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ControlsMode {
+/// What `LARP_CONTROLS` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlsMode {
     Auto,
     Mnk,
     Pad,
@@ -102,6 +103,12 @@ pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
         invert_y: INVERT_Y.load(Ordering::Relaxed),
         menus: false,
     })
+}
+
+/// The keys `controls.ini` (or the defaults) binds to each pad control, for
+/// the key-cap prompts.
+pub(super) fn prompt_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    load_config().prompt_keys()
 }
 
 fn load_config() -> &'static Binds {

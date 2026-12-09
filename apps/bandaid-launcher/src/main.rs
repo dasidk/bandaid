@@ -114,7 +114,7 @@ const PAGES: [(&str, &[Item]); 8] = [
     ("EFFECTS", &[x("exposure"), x("vibrance"), x("texture_detail"), x("vignette"), x("screen_overlay"), x("lens_flare"), x("depth_of_field")]),
     ("FOLDERS", &[Item::Folder(0), Item::Folder(1), Item::Folder(2), Item::Folder(3)]),
     ("CONTROLLER", &[Item::DsTriggers, Item::DsLightbar]),
-    ("KEYBOARD", &[x("mouse_look"), x("mouse_sensitivity"), x("mouse_invert"), x("vehicle_camera")]),
+    ("KEYBOARD", &[x("mouse_look"), x("mouse_sensitivity"), x("mouse_invert"), x("vehicle_camera"), x("prompts")]),
 ];
 
 /// What a key of the foot does.

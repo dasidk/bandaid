@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use larp_core::pad::PadControl;
+
 /// The player sits in a vehicle (`crate::vehicle::in_vehicle`, set by the poll): the
 /// move up / down keys press the right / left triggers (gas / brake), as `car_mode` does.
 pub(super) static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
@@ -320,7 +322,6 @@ impl Binds {
     }
 
     /// The keys bound to `out`, in the actions' order.
-    #[allow(dead_code)] // the key-cap prompts' list (not ported)
     pub(super) fn keys_of(&self, out: Out) -> Vec<u8> {
         let mut keys = Vec::new();
         for bind in self.list.iter().filter(|b| b.out == out) {
@@ -332,7 +333,50 @@ impl Binds {
         }
         keys
     }
+
+    /// The keys that press each pad control, first choice first: what the
+    /// key-cap prompts show (`larp_game::prompts::use_bound_keys`). A control
+    /// pressed by keys alone with others (`focus`, LS and RS together) is not
+    /// listed under either; the right stick's directions are the mouse unless
+    /// bound, and then keep the stick's picture.
+    pub(super) fn prompt_keys(&self) -> Vec<(PadControl, Vec<u8>)> {
+        use PadControl as C;
+        let mut out: Vec<(PadControl, Vec<u8>)> = PROMPT_BUTTONS
+            .iter()
+            .map(|&(control, bit)| (control, self.keys_of(Out::Buttons(bit))))
+            .collect();
+        out.push((C::LeftTrigger, self.keys_of(LeftTrigger)));
+        out.push((C::RightTrigger, self.keys_of(RightTrigger)));
+        for (dir, left, right) in [
+            (Dir::Up, C::LeftStickUp, C::RightStickUp),
+            (Dir::Down, C::LeftStickDown, C::RightStickDown),
+            (Dir::Left, C::LeftStickLeft, C::RightStickLeft),
+            (Dir::Right, C::LeftStickRight, C::RightStickRight),
+        ] {
+            out.push((left, self.keys_of(Out::LeftStick(dir))));
+            out.push((right, self.keys_of(Out::RightStick(dir))));
+        }
+        out
+    }
 }
+
+/// The pad's buttons as the prompts name them, with their bits.
+pub(super) const PROMPT_BUTTONS: &[(PadControl, u32)] = &[
+    (PadControl::Menu, MENU),
+    (PadControl::View, VIEW),
+    (PadControl::A, A),
+    (PadControl::B, B),
+    (PadControl::X, X),
+    (PadControl::Y, Y),
+    (PadControl::Up, UP),
+    (PadControl::Down, DOWN),
+    (PadControl::Left, LEFT),
+    (PadControl::Right, RIGHT),
+    (PadControl::LeftShoulder, LEFT_SHOULDER),
+    (PadControl::RightShoulder, RIGHT_SHOULDER),
+    (PadControl::LeftStick, LEFT_STICK),
+    (PadControl::RightStick, RIGHT_STICK),
+];
 
 /// What the bound keys press, a poll's worth.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -419,6 +463,34 @@ mod tests {
 
     fn binds(text: &str) -> Binds {
         Binds::from_ini(&parse_ini(text))
+    }
+
+    fn prompt(b: &Binds, control: PadControl) -> Vec<u8> {
+        b.prompt_keys().into_iter().find(|(c, _)| *c == control).map(|(_, k)| k).unwrap()
+    }
+
+    #[test]
+    fn prompt_keys_follow_the_defaults_in_the_actions_order() {
+        let b = binds("");
+        // A: jump (Space) before confirm (Enter).
+        assert_eq!(prompt(&b, PadControl::A), vec![b' ', 0x0D]);
+        assert_eq!(prompt(&b, PadControl::Y), vec![b'F']);
+        assert_eq!(prompt(&b, PadControl::LeftTrigger), vec![0x02]);
+        assert_eq!(prompt(&b, PadControl::RightTrigger), vec![0x01]);
+        assert_eq!(prompt(&b, PadControl::LeftStickUp), vec![b'W']);
+        assert_eq!(prompt(&b, PadControl::LeftStickRight), vec![b'D']);
+        // The right stick is the mouse: no keys, the stick's picture stays.
+        assert!(prompt(&b, PadControl::RightStickUp).is_empty());
+        // `focus` presses LS and RS together: under neither alone.
+        assert!(!prompt(&b, PadControl::LeftStick).contains(&b'T'));
+        assert!(!prompt(&b, PadControl::RightStick).contains(&b'T'));
+    }
+
+    #[test]
+    fn prompt_keys_follow_a_rebinding() {
+        let b = binds("enter_vehicle = E\njump = J");
+        assert_eq!(prompt(&b, PadControl::Y)[0], b'E');
+        assert_eq!(prompt(&b, PadControl::A)[0], b'J');
     }
 
     fn keys(b: &Binds, name: &str) -> Vec<u8> {
