@@ -905,6 +905,10 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
 /// `to_open` if `later`, else opened here one by one.
 fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>) -> bool {
     let range = start / BLOCK..end.div_ceil(BLOCK);
+    // bandaid: nothing guarded in the range: no lists made for it.
+    if g.protected.range(range.clone()).next().is_none() && g.alias.range(range.clone()).next().is_none() {
+        return false;
+    }
     let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
     // Aliases in the range: the guarded blocks whose bytes they show are
     // written as well.

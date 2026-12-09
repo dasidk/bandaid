@@ -531,7 +531,9 @@ fn worker() {
         {
             let mut woken = s.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !*woken {
-                woken = s.wake.wait_timeout(woken, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                // bandaid: woken by work (a piece back, stock low), not by a 50 ms
+                // poll that scanned every class whether anything had changed.
+                woken = s.wake.wait(woken).unwrap_or_else(|e| e.into_inner());
             }
             *woken = false;
         }
@@ -961,6 +963,7 @@ impl Drop for Back {
         if crate::host::references(&p.resource) != 1 {
             add(C::Parked, 1);
             c.parked.push(p);
+            nudge(s);
             return;
         }
         {
@@ -981,6 +984,7 @@ impl Drop for Back {
             add(C::GivenBack, 1);
             c.dirty.push(p);
         }
+        nudge(s);
     }
 }
 
@@ -1122,10 +1126,12 @@ pub(crate) fn give_back(mut slab: Slab) {
     if slab.on_card {
         s.card_classes[slab.class].lock().unwrap_or_else(|e| e.into_inner()).parked.push(piece);
         add(C::CardReturned, 1);
+        nudge(s);
         return;
     }
     s.classes[slab.class].lock().unwrap_or_else(|e| e.into_inner()).parked.push(piece);
     add(C::Returned, 1);
+    nudge(s);
 }
 
 /// A small mirrored copy alive (`report`): `size` on 64 KiB.

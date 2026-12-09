@@ -124,7 +124,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -147,7 +147,7 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+const LOG: usize = 65536;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -2121,9 +2121,15 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    // bandaid: a quarter of the pages a sweep (each entry looked at every 16 frames
+    // instead of 4): release is pure reclamation checked against frame numbers, so a
+    // later look only keeps the memory a few frames longer, never a stale view.
+    static SWEEP_PAGE: AtomicUsize = AtomicUsize::new(0);
+    let sweep_first = SWEEP_PAGE.fetch_add(256, Relaxed) % PAGES;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
+        for i in 0..256 {
+            let p = (sweep_first + i) % PAGES;
+            let Some(page) = table.0[p].get() else { continue };
             for (n, e) in page.iter().enumerate() {
                 let used = e.used.load(Relaxed);
                 if used == 0 {
