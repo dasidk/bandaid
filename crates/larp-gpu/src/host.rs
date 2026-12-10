@@ -14163,11 +14163,6 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The window the swap chain presents into, or null before there is one.
-pub fn presentation_hwnd() -> *mut std::ffi::c_void {
-    SHOWN_IN.load(Ordering::Acquire) as *mut _
-}
-
 /// Retire a presentation window on `WM_NCDESTROY`, before the next Present.
 /// A helper's destruction or a late notification for the previous window
 /// must leave the current presentation window alone.
