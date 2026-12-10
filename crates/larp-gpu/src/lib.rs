@@ -90,6 +90,7 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod frame_report;
 mod finals;
 pub mod cardzones;
 mod fillclose;
