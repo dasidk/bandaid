@@ -100,6 +100,7 @@ mod hotcount;
 pub mod hdr;
 pub mod hud_layout;
 mod host;
+pub use host::{is_title_window, window_destroyed};
 mod output_mode;
 mod indirect;
 pub mod list;
