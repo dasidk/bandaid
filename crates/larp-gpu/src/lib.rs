@@ -89,6 +89,9 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 pub mod fence;
+pub fn opt_fence_wait() -> bool {
+    !std::env::var("LARP_OPT_FENCE_WAIT").is_ok_and(|s| matches!(s.trim(), "0" | "off" | "false"))
+}
 pub mod frame;
 mod finals;
 pub mod cardzones;
