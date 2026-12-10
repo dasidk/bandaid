@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
@@ -25,7 +25,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 

@@ -11,6 +11,7 @@ mod hooks;
 mod inspect;
 mod mfg;
 mod mips;
+mod mods;
 mod pieces;
 mod run;
 mod shader;
@@ -307,6 +308,7 @@ fn main() -> Result<()> {
             if execute {
                 // Before the D3D12 device, NGX and Streamline are made in `run`.
                 mfg::load();
+                mods::load();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
