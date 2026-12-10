@@ -13404,6 +13404,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::frame_report::frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::copyslab::frame(); // `LARP_COPY_SLABS`: per-frame counts, the worker's nudge
@@ -13517,6 +13518,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let (busy, idle, stood) = card_clock_line(frames, ms);
+        crate::frame_report::sample(busy, cpu, draws);
         crate::overlay::perf::second(busy, copy_mb, ms, idle, stood);
         crate::overlay::feed::second([ms, cpu, copy_ms, gpu, back_ms, copy_mb, back_mb, busy, draws]);
         crate::hostmem::second();

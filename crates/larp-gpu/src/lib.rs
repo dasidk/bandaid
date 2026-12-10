@@ -100,6 +100,7 @@ mod hotcount;
 pub mod hdr;
 pub mod hud_layout;
 mod host;
+pub mod frame_report;
 mod output_mode;
 mod indirect;
 pub mod list;
