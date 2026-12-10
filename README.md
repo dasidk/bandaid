@@ -95,10 +95,11 @@ game build larp's prompts know (`build  Xbox Series master` at the top of
 Every `.dll` and `.asi` in a `mods` folder is loaded into the game's process
 at the start, before the graphics device is made, as
 [larpcity/larp](https://github.com/larpcity/larp) does. The folders, in order:
-`mods\` beside `bandaid.exe`, in the folder above it and in the one above
-that (so `mods\` in the root of a source tree or of a release works), then
-`%LOCALAPPDATA%\larp\mods\`. A file name is loaded once, from the first
-folder that has it. `logs\play.log` says which files were loaded.
+`mods\` beside `bandaid.exe`, `mods\` in the root of the installation (the
+folder above a release's `bin\`, or the root of a source tree), then
+`%LOCALAPPDATA%\larp\mods\`. No folder outside the installation is looked
+at. A file name is loaded once, from the first folder that has it.
+`logs\play.log` says which files were loaded.
 
 No mod is shipped, and without a `mods` folder nothing changes. A mod is a
 third party's program that runs with the game's rights and yours: only use

@@ -3,19 +3,39 @@
 //! program that runs with the game's and the user's rights; none is shipped, and with no `mods` folder nothing
 //! happens.
 //!
-//! The folders, in order: `mods\` beside bandaid.exe, in the folder above it and in the one above that (a source
-//! tree keeps bandaid.exe in `target\release\`, a release in `bin\`), then `%LOCALAPPDATA%\larp\mods\`. A file name
-//! is loaded once, from the first folder that has it, and a folder's files load in name order.
-//! `LARP_NO_MODS=1` turns the loader off.
+//! The folders, in order: `mods\` beside bandaid.exe; `mods\` in the root of the installation (the folder above a
+//! release's `bin\`, or the root of a source tree, whose bandaid.exe is in `target\<profile>\`); then
+//! `%LOCALAPPDATA%\larp\mods\`. No other folder above the program is looked at: a `mods` folder outside the
+//! installation may be somebody else's. A file name is loaded once, from the first folder that has it, and a
+//! folder's files load in name order. `LARP_NO_MODS=1` turns the loader off.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// The `mods` folders of the installation the program `exe` is in: beside it; in the folder above when it is in a
+/// release's `bin\`; in the root of a source tree when it is in cargo's `target\<profile>\`. Nothing further up.
+fn install_folders(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Some(bin) = exe.parent() else { return dirs };
+    dirs.push(bin.join("mods"));
+    let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    if let Some(above) = bin.parent() {
+        if named(bin, "bin") {
+            dirs.push(above.join("mods"));
+        } else if named(above, "target")
+            && let Some(root) = above.parent()
+        {
+            dirs.push(root.join("mods"));
+        }
+    }
+    dirs
+}
 
 /// Where mods are looked for, in order.
 fn folders() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
-        dirs.extend(exe.ancestors().skip(1).take(3).map(|dir| dir.join("mods")));
+        dirs.extend(install_folders(&exe));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("larp").join("mods"));
@@ -69,8 +89,25 @@ pub fn load() {
 
 #[cfg(test)]
 mod tests {
-    use super::files;
+    use super::{files, install_folders};
     use std::path::PathBuf;
+
+    #[test]
+    fn only_the_installation_s_own_folders_are_looked_in() {
+        let at = |parts: &[&str]| parts.iter().collect::<PathBuf>();
+        // A release: `bin\` and the folder above it, not the folder the release was unpacked into.
+        assert_eq!(
+            install_folders(&at(&["games", "bandaid", "bin", "bandaid.exe"])),
+            [at(&["games", "bandaid", "bin", "mods"]), at(&["games", "bandaid", "mods"])]
+        );
+        // A source tree: `target\release\` and the tree's root, not `target\` and not the folder above the tree.
+        assert_eq!(
+            install_folders(&at(&["src", "bandaid", "target", "release", "bandaid.exe"])),
+            [at(&["src", "bandaid", "target", "release", "mods"]), at(&["src", "bandaid", "mods"])]
+        );
+        // Anywhere else: only beside the program.
+        assert_eq!(install_folders(&at(&["games", "bandaid.exe"])), [at(&["games", "mods"])]);
+    }
 
     fn names(found: &[PathBuf], root: &PathBuf) -> Vec<String> {
         found.iter().map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect()
