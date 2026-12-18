@@ -15,6 +15,10 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 mod dwrite;
+#[cfg(windows)]
+mod fallback;
+#[cfg(windows)]
+pub use fallback::set_locale;
 pub mod look;
 mod scene;
 mod theme;
@@ -403,6 +407,13 @@ impl Ui {
         self.drawn
     }
 
+    /// The output from now on: HDR10 with its paper white at `paper_white_nits` (the colours PQ-encoded), or SDR
+    /// (`None`). Takes effect at the next record.
+    #[cfg(windows)]
+    pub fn set_hdr(&mut self, paper_white_nits: Option<f32>) {
+        self.gpu.set_hdr(paper_white_nits);
+    }
+
     /// Records the frame built last into `list` (an `ID3D12GraphicsCommandList*`) over `target` (an
     /// `ID3D12Resource*` in the render-target state, of the frame's format). Sets the list's render target, viewport,
     /// root signature, pipeline and descriptor heaps.
@@ -452,6 +463,10 @@ mod tests {
         // `LARP_EGUI_POINTER=x,y` the mouse there; `LARP_EGUI_MENU=cursor,editing` the menu's cursor.
         let size = std::env::var("LARP_EGUI_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
         let (W, H): (u32, u32) = size.unwrap_or((1280, 720));
+        // `LARP_EGUI_HDR=<paper white nits>`: the frame drawn as on an HDR10 output (R10G10B10A2, PQ), read back
+        // decoded to sRGB bytes, so the same checks and the dump show how it looks.
+        let hdr: Option<f32> = std::env::var("LARP_EGUI_HDR").ok().and_then(|v| v.parse().ok());
+        let target_format = if hdr.is_some() { DXGI_FORMAT_R10G10B10A2_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM };
         // SAFETY: a test's own device and objects, waited on before they are read or dropped.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
@@ -479,14 +494,14 @@ mod tests {
                         Height: H,
                         DepthOrArraySize: 1,
                         MipLevels: 1,
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Format: target_format,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                         ..Default::default()
                     },
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     Some(&D3D12_CLEAR_VALUE {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Format: target_format,
                         Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 1.0] },
                     }),
                     &mut target,
@@ -529,7 +544,16 @@ mod tests {
                 .ok()
                 .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b == "1"))))
                 .unwrap_or((2, false));
-            let menu = scene::tests::sample_menu(cursor, editing);
+            let mut menu = scene::tests::sample_menu(cursor, editing);
+            // `LARP_EGUI_ZH=1`: the rows' names and descriptions in Chinese (the font fallback's check).
+            if std::env::var_os("LARP_EGUI_ZH").is_some() {
+                crate::set_locale("zh-CN");
+                let names = ["显示模式", "分辨率", "帧率上限", "HUD 与统计", "亮度 (EV)", "毛发显示品质", "垂直同步", "画面锐化"];
+                for (i, r) in menu.menu.rows.iter_mut().enumerate() {
+                    r.label = names[i % names.len()].into();
+                    r.about = "此设置在游戏运行时立即生效，保存在设置文件中。".into();
+                }
+            }
             if let Some((x, y)) = std::env::var("LARP_EGUI_POINTER").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))) {
                 set_pointer(Some((x, y)));
             }
@@ -538,7 +562,7 @@ mod tests {
             // `LARP_EGUI_PANELS=1`: the panels alone, at the old ImGui preview's place (margin 12), to lay beside it.
             let panels_only = std::env::var_os("LARP_EGUI_PANELS").is_some();
             let place = look::Place { menu_scale: scale, panel_scale: scale, margin: if panels_only { 12.0 } else { 6.0 }, ..look::Place::default() };
-            let format = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+            let format = target_format.0 as u32;
             // `LARP_EGUI_CASE`: one of the old previews' pictures alone (with `LARP_EGUI_PANELS=1`): `panel`, `compact`,
             // `cores` (stacked under the panel's box, as the old preview stacked it), `top`; `cores-top` the F8 window
             // with the layer's biggest threads; `all` the three with the old F8 window; else all of them.
@@ -561,6 +585,7 @@ mod tests {
                 allocator.Reset().unwrap();
                 let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                 list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+                ui.set_hdr(hdr);
                 let recorded = built && ui.record(list.as_raw(), target.as_raw());
                 let barrier = |before, after| D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -583,7 +608,7 @@ mod tests {
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                                     Offset: 0,
-                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: W, Height: H, Depth: 1, RowPitch: pitch },
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: target_format, Width: W, Height: H, Depth: 1, RowPitch: pitch },
                                 },
                             },
                         },
@@ -611,6 +636,26 @@ mod tests {
                     readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: (pitch * H) as usize }), Some(&mut at)).unwrap();
                     pixels = std::slice::from_raw_parts(at.cast::<u8>(), (pitch * H) as usize).to_vec();
                     readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                    if let Some(paper) = hdr {
+                        // HDR10 back to sRGB bytes: PQ decoded, BT.2020 to BT.709, over the paper white, sRGB encoded.
+                        let pq = |e: f32| {
+                            let p = e.max(0.0).powf(1.0 / 78.84375);
+                            ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125) * 10_000.0
+                        };
+                        let srgb = |l: f32| {
+                            let l = l.clamp(0.0, 1.0);
+                            let e = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+                            (e * 255.0).round() as u8
+                        };
+                        for px in pixels.chunks_exact_mut(4) {
+                            let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                            let [r, g, b] = [w & 1023, (w >> 10) & 1023, (w >> 20) & 1023].map(|c| pq(c as f32 / 1023.0) / paper);
+                            let lr = 1.660491 * r - 0.587641 * g - 0.072850 * b;
+                            let lg = -0.124550 * r + 1.132900 * g - 0.008349 * b;
+                            let lb = -0.018151 * r - 0.100579 * g + 1.118730 * b;
+                            px.copy_from_slice(&[srgb(lr), srgb(lg), srgb(lb), 255]);
+                        }
+                    }
                 }
                 (recorded, pixels)
             };

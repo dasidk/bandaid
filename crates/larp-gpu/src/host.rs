@@ -18291,6 +18291,13 @@ impl Meter {
         } else {
             0
         };
+        if larp_core::flight::enabled() {
+            static PREV_WORK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+            let rt = crate::rt::driving_counts();
+            let now = [rt[0] + rt[2], rt[5], crate::texevents::made_counts()[0]];
+            let d = |i: usize| now[i].saturating_sub(PREV_WORK[i].swap(now[i], Ordering::Relaxed));
+            larp_core::flight::set_frame_work(d(0), d(1), d(2));
+        }
         larp_core::flight::on_present_end(larp_core::flight::qpc_now(), frame_draws, pso_delta, rt_delta, fg_state);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -20092,7 +20099,7 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || crate::hdrshot::reading();
+        let shots = crate::hdrshot::reads(crate::capture::wanted(frame) || crate::capture::listed(frame));
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
@@ -20109,7 +20116,7 @@ impl Host {
                 [own.0, own.1],
                 [width, height],
                 format,
-                read_now,
+                shots.now,
             )
         {
             p.meter.frame(p.hwnd);
@@ -20142,7 +20149,7 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let slot = if late() && !read_now {
+            let slot = if late() && !shots.now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -20164,7 +20171,8 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let hdr_shot = crate::hdrshot::calibrating()
+            let hdr_shot = shots
+                .scene
                 .then(|| {
                     let (to, from) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     crate::barriers::record_textures(list, &to);
@@ -20227,7 +20235,8 @@ impl Host {
                     }
                 })
                 .flatten();
-            let final_shot = crate::hdrshot::final_wanted()
+            let final_shot = shots
+                .shown()
                 .then(|| {
                     if drawn {
                         if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
@@ -20283,7 +20292,7 @@ impl Host {
                 crate::hdrshot::take(&buffer, &footprint);
             }
             if let Some((buffer, footprint)) = final_shot {
-                crate::hdrshot::take_final(&buffer, &footprint);
+                crate::hdrshot::take_final(&buffer, &footprint, shots);
             }
             slow_submit::report("present", slow_submit::Detail::PresentWait, || {
                 let paced = paced_in_flight(streamline || crate::skodar::ready());

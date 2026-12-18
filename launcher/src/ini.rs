@@ -21,9 +21,9 @@ pub const KEYS: [(&str, &str); 16] = [
     ("mfg_unlocker", "off"),
     ("cache_dir", "default"),
     ("data_dir", "default"),
-    ("dlss_dir", "none"),
-    ("fsr_dir", "none"),
-    ("streamline_dir", "none"),
+    ("dlss_dir", "bin\\dlss"),
+    ("fsr_dir", "bin\\fsr"),
+    ("streamline_dir", "bin\\streamline"),
     ("fresh_save", "off"),
 ];
 
@@ -310,16 +310,17 @@ overlay = on
 ; The look of the performance panel and menus: oplite (the new look) or ours (the classic one).
 menu_look = oplite
 
-; Folders: default/none, or a folder. By default the shader cache is the shared one
+; Folders: default, or a folder. By default the shader cache is the shared one
 ; (%LOCALAPPDATA%\\larp-epoch3-frontier\\cache-v06) and the game's saves and settings go to %LOCALAPPDATA%\\larp\\data.
 cache_dir = default
 data_dir = default
 
 ; Where the upscalers' and NVIDIA Streamline's files are (nvngx_dlss.dll; FSR's DLLs; sl.interposer.dll
-; and the other sl.*.dll for Skodar and Streamline frame generation).
-dlss_dir = none
-fsr_dir = none
-streamline_dir = none
+; and the other sl.*.dll for Skodar and Streamline frame generation): a folder (one given relative is under
+; this file's folder), or none (larp looks in dlss, fsr and streamline beside larp.exe).
+dlss_dir = bin\\dlss
+fsr_dir = bin\\fsr
+streamline_dir = bin\\streamline
 
 ; Before each launch, put this folder's 7952987A\\saves back into the data folder; needs a data_dir of its own.
 ; off: the saves are left as they are.
@@ -578,7 +579,7 @@ mod tests {
     #[test]
     fn template_help() {
         let lines = split_lines(TEMPLATE);
-        assert!(help_in(&lines, "cache_dir").unwrap().starts_with("Folders: default/none"));
+        assert!(help_in(&lines, "cache_dir").unwrap().starts_with("Folders: default, or a folder"));
         assert!(help_in(&lines, "fsr_dir").unwrap().starts_with("Where the upscalers"));
     }
 }

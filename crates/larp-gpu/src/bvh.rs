@@ -156,7 +156,9 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    let began = std::time::Instant::now();
     crate::rt::built(list, count, descs);
+    larp_core::flight::add_rt_hook_us(began.elapsed().as_micros() as u64);
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
@@ -165,7 +167,9 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    let began = std::time::Instant::now();
     crate::rt::rehydrated(list, count, descs, cpu);
+    larp_core::flight::add_rt_hook_us(began.elapsed().as_micros() as u64);
     0
 }
 
@@ -174,7 +178,9 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    let began = std::time::Instant::now();
     crate::rt::copied(list, dest, source, mode);
+    larp_core::flight::add_rt_hook_us(began.elapsed().as_micros() as u64);
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`

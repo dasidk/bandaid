@@ -1,5 +1,6 @@
-//! A small Direct3D 12 painter for egui's triangles, as Dear ImGui's DX12 backend is: one root signature (two
-//! constants, the screen's size in points; one view of a texture; a linear, clamped sampler), a pipeline a
+//! A small Direct3D 12 painter for egui's triangles, as Dear ImGui's DX12 backend is: one root signature (four
+//! constants: the screen's size in points, the HDR scale, a spare; one view of a texture; a linear, clamped sampler),
+//! a pipeline a
 //! back-buffer format and way of blending, a scissor a mesh, egui's textures in a shader-visible heap of their own.
 //!
 //! Two ways of blending. egui's meshes (the menu, the caller's corner panel): premultiplied colours, blended (ONE,
@@ -16,6 +17,10 @@
 //! texture's upload) is kept as long. Textures are sent up with copies recorded before the drawing on the same list.
 //!
 //! Shaders are compiled at the start with the system's compiler (`d3dcompiler_47.dll`, shader model 5.0).
+//!
+//! On an HDR10 output ([`Gpu::set_hdr`]) every colour is written as the display wants it: the sRGB colour made
+//! linear, taken from BT.709 to BT.2020 primaries, at the paper white's brightness, PQ-encoded. Blending then
+//! happens in PQ code values, so a part over a bright picture comes out a little darker than in SDR.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -33,7 +38,20 @@ use crate::scene::Painted;
 /// texel, no change of space; the panels' (`ps_straight`): the vertex colour (straight) with its alpha times the
 /// texel's (their texture is white, its coverage in alpha), as ImGui's shader with its white atlas.
 const SHADER: &str = r#"
-cbuffer Screen : register(b0) { float2 size; };
+cbuffer Screen : register(b0) { float2 size; float hdr_scale; float spare; };
+float3 srgb_to_linear(float3 c) {
+    return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+// An sRGB colour as HDR10 wants it: linear, BT.2020 primaries, `hdr_scale` (paper white / 10,000 nits), PQ.
+float3 hdr10(float3 c) {
+    float3 l = srgb_to_linear(saturate(c));
+    float3 w = float3(
+        dot(float3(0.6274040, 0.3292820, 0.0433136), l),
+        dot(float3(0.0690970, 0.9195400, 0.0113612), l),
+        dot(float3(0.0163916, 0.0880132, 0.8955950), l));
+    float3 y = pow(max(w * hdr_scale, 0.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
 struct In { float2 pos : POSITION; float2 uv : TEXCOORD0; float4 colour : COLOR0; };
 struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 colour : COLOR0; };
 Out vs(In i) {
@@ -46,10 +64,19 @@ Out vs(In i) {
 Texture2D image : register(t0);
 SamplerState linear_clamp : register(s0);
 float4 ps(Out i) : SV_Target {
-    return i.colour * image.Sample(linear_clamp, i.uv);
+    float4 c = i.colour * image.Sample(linear_clamp, i.uv);
+    if (hdr_scale > 0.0) {
+        float3 straight = c.a > 0.0 ? c.rgb / c.a : float3(0.0, 0.0, 0.0);
+        c.rgb = hdr10(straight) * c.a;
+    }
+    return c;
 }
 float4 ps_straight(Out i) : SV_Target {
-    return float4(i.colour.rgb, i.colour.a * image.Sample(linear_clamp, i.uv).a);
+    float4 c = float4(i.colour.rgb, i.colour.a * image.Sample(linear_clamp, i.uv).a);
+    if (hdr_scale > 0.0) {
+        c.rgb = hdr10(c.rgb);
+    }
+    return c;
 }
 "#;
 
@@ -196,6 +223,8 @@ pub(crate) struct Gpu {
     /// Frames recorded so far, and the frames in flight at most.
     records: u64,
     frames: u64,
+    /// On an HDR10 output: the paper white over 10,000 nits (the shaders' `hdr_scale`); 0 on an SDR one.
+    hdr_scale: f32,
 }
 
 impl Gpu {
@@ -267,7 +296,13 @@ impl Gpu {
             doomed: Vec::new(),
             records: 0,
             frames: u64::from(frames),
+            hdr_scale: 0.0,
         })
+    }
+
+    /// The output from now on: HDR10 with its paper white at `paper_white_nits`, or SDR (`None`).
+    pub(crate) fn set_hdr(&mut self, paper_white_nits: Option<f32>) {
+        self.hdr_scale = paper_white_nits.filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| (n / 10_000.0).min(1.0));
     }
 
     /// Whether the panels are blended in linear light on 8-bit back buffers (their text is laid thinner then).
@@ -590,7 +625,8 @@ impl Gpu {
             }]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            list.SetGraphicsRoot32BitConstants(0, 2, frame.points.as_ptr().cast(), 0);
+            let constants = [frame.points[0], frame.points[1], self.hdr_scale, 0.0];
+            list.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.IASetVertexBuffers(
                 0,
@@ -848,9 +884,9 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,

@@ -1,7 +1,7 @@
-//! `LARP_MENU=egui` (off by default; `imgui`, its old name, still taken) with `LARP_OVERLAY_OURS=1`: the alternative
-//! performance panel in the corner drawn with egui (`larp-egui`) in the settings menu's style, in place of the text
-//! panel. Not on an HDR output (the text panel stays there), nor on a back buffer of a format other than 8- or 10-bit
-//! UNORM.
+//! The performance panel, the settings menu, the F8 window and the pipelines' pill, drawn with egui (`larp-egui`) in
+//! the oplite look: the only interface (the old text panel is gone; `LARP_MENU` and `LARP_MENU_LOOK` are no longer
+//! read). On an SDR output and on an HDR10 one (its colours PQ-encoded at the paper white), on back buffers of 8- or
+//! 10-bit UNORM.
 //!
 //! (Without the oplite look the settings menu stays the text one: the egui drawing is given no menu, only the
 //! corner panel. Each present while the panel shows, [`record`]
@@ -16,23 +16,18 @@ use windows::core::Interface;
 
 use crate::overlay as root;
 
-/// Whether the switch is on (read once).
+/// The egui interface is always the one drawn (logged once).
 fn switched_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MENU")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("egui") || v.trim().eq_ignore_ascii_case("imgui"));
-        if on {
-            tracing::info!("overlay: the performance panel is drawn with egui (LARP_MENU=egui)");
-        }
-        on
+        tracing::info!("overlay: the interface is drawn with egui (SDR and HDR10)");
+        true
     })
 }
 
-/// Whether the panel is to be drawn with egui now: the switch is on, the output is not HDR and the drawing did not
-/// fail to start. Else the text panel (`super::super::show_in_corner`).
+/// Whether the interface can be drawn now: the drawing did not fail to start (then nothing is drawn).
 fn on() -> bool {
-    switched_on() && !crate::hdr::hdr_active() && !FAILED.load(Ordering::Relaxed)
+    switched_on() && !FAILED.load(Ordering::Relaxed)
 }
 
 /// Whether `LARP_MENU_LOOK=oplite` is set with `LARP_MENU=egui` and `LARP_OVERLAY_OURS=1` (read once; off by default):
@@ -42,10 +37,7 @@ fn on() -> bool {
 pub(crate) fn look() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = switched_on()
-            && super::on()
-            && !crate::overlay::oplite::on()
-            && std::env::var("LARP_MENU_LOOK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("oplite"));
+        let on = switched_on() && super::on() && !crate::overlay::oplite::on();
         if on {
             tracing::info!("overlay: the menu and the performance panel in the oplite look, drawn with egui (LARP_MENU_LOOK=oplite)");
         }
@@ -187,7 +179,6 @@ static UI: Mutex<Option<larp_egui::Ui>> = Mutex::new(None);
 /// Whether the drawing takes a back buffer of `format`: 8- or 10-bit UNORM, not HDR.
 fn takes(format: DXGI_FORMAT) -> bool {
     matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
-        && !crate::hdr::hdr_active()
 }
 
 /// Whether the performance panel in the corner is drawn here, in the menu's style, on a back buffer of `format`
@@ -249,12 +240,14 @@ pub(crate) fn record(
         // SAFETY: the host's device, which lives as long as the process.
         *ui = unsafe { larp_egui::Ui::new(device.as_raw(), FRAMES) };
         if ui.is_none() {
-            tracing::warn!("overlay: the egui drawing could not start; the text panel is shown");
+            tracing::warn!("overlay: the egui drawing could not start; no interface is shown");
             FAILED.store(true, Ordering::Relaxed);
             return;
         }
     }
     let Some(ui) = ui.as_mut() else { return };
+    // The menu's language, for the letters its faces lack (`larp_egui::set_locale`).
+    larp_egui::set_locale(larp_core::i18n::language());
     let (framed, has_corner) = if look() {
         // The F9 panel in its look, at its size times the output's scale (1 on a 2560 x 1440 output,
         // `copy::output_scale`) times the panel size picked in the menu (`panel_scale`), in its corner as our own
@@ -306,6 +299,8 @@ pub(crate) fn record(
         unsafe { list.ResourceBarrier(&[crate::host::transition(back, from, next)]) };
     };
     to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    // HDR10: the colours PQ-encoded at the paper white (the menu's HDR calibration may change it at any time).
+    ui.set_hdr(crate::hdr::hdr_active().then(crate::hdr::paper_white));
     // SAFETY: the list is open; the back buffer is in the render-target state, of the frame's size and format.
     unsafe { ui.record(list.as_raw(), back.as_raw()) };
     to(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);

@@ -227,6 +227,11 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    // For finding what a frame's ray-tracing work costs: `LARP_RT_HOST=0` runs as a card without ray tracing does.
+    if std::env::var("LARP_RT_HOST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")) {
+        tracing::warn!("host ray tracing: switched off (LARP_RT_HOST=0)");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.

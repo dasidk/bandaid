@@ -158,6 +158,7 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
@@ -1493,6 +1494,13 @@ impl Read {
                     self.twins.push((into_twin, at, twin.clone(), r.sub));
                 }
             }
+            // (An entry into unordered access: the title's shaders write this texture, `LARP_DISCARD_READ_KEEP`.)
+            if matches!(
+                r.layout[1],
+                LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            ) {
+                copy.note_shader_written();
+            }
             let mut zeros = false;
             // (Only an entry out of the undefined layout takes a texture into
             // use; props are cached on `HostTexture`, so zero COM calls here.)
@@ -1506,14 +1514,20 @@ impl Read {
                 // unordered access only here, so the same textures are zeroed: by a clear now.)
                 let is_uav_only = (!made_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) || copy.s3_upgraded_rtv())
                     && made_flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-                if should_zero_on_discard(
-                    discard_zero_mode(),
-                    copy.pooled(),
-                    copy.in_alias_pool(),
-                    copy.clear_color().is_some(),
-                    is_uav_only,
-                    false,
-                ) && let Some(taken) = taken(r.layout, r.flags, made_flags, format, samples)
+                // A texture of unordered access only that the title's shaders write, taken into a layout
+                // that is only read: left as it is (`discard_read_keep`).
+                let kept_for_read =
+                    is_uav_only && pure_read_layout(r.layout[1]) && copy.shader_written() && discard_read_keep();
+                if !kept_for_read
+                    && should_zero_on_discard(
+                        discard_zero_mode(),
+                        copy.pooled(),
+                        copy.in_alias_pool(),
+                        copy.clear_color().is_some(),
+                        is_uav_only,
+                        false,
+                    )
+                    && let Some(taken) = taken(r.layout, r.flags, made_flags, format, samples)
                 {
                     note_taken(taken, copy, r.sub, r.layout[1]);
                     let list = match taken {
@@ -2828,6 +2842,32 @@ pub(crate) fn discard_zero_mode() -> DiscardZeroMode {
             tracing::info!(?mode, "barriers: discard zeroing scope overridden (LARP_DISCARD_ZERO)");
         }
         mode
+    })
+}
+
+/// Whether a texture of unordered access only, which the title's shaders write, keeps what it holds when
+/// the title takes it out of the undefined layout, with discard, into a layout that is only read
+/// (`LARP_DISCARD_READ_KEEP`; unset: on, `0` or `off`: zeroed as the other takes are).
+///
+/// The title lets go of a texture its compute passes have just written (unordered access to undefined)
+/// and takes it back for the pass that reads it (undefined to shader resource, with discard). Which
+/// textures go that way and which pass straight from written to read follows from where the title's
+/// pool puts them, so it changes with the render size. A discard can only empty a texture that has
+/// clear metadata, a render target or depth; one of unordered access only has none and keeps its memory,
+/// and the reading pass gets what was written. Zeros there took the written data away: at some render
+/// sizes the picture smeared, at others a pass read zeros unnoticed. Takes into a layout that is written,
+/// and every take of a render target, are zeroed as before.
+fn discard_read_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DISCARD_READ_KEEP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "barriers: a shader-written texture of unordered access only keeps its content when taken into use for \
+             reading with discard (LARP_DISCARD_READ_KEEP)"
+        );
+        on
     })
 }
 

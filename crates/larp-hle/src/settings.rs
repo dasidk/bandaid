@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod launcher;
 mod look;
 mod menu;
 // The alternate look's settings (menu colour, background, panel opacity, F9 panel
@@ -904,6 +905,25 @@ pub fn load(path: PathBuf) {
         // Live layer options start at launcher env vars (`LARP_HDR_*` / `LARP_TEXTURE_BIAS`) but remain editable via F10.
         if matches!(o.def.target, Target::HdrTonemap { .. } | Target::TextureBias) {
             o.env = None;
+        }
+    }
+    for o in &mut opts {
+        // What the launcher set from its options file is where the setting starts, and the menu's from then on
+        // (`launcher`): the setting takes the value as the file's, and no variable fixes it. A size given by one
+        // of the two older variables stays fixed.
+        let (Some(var), Some((_, value))) = (o.def.env, o.env.as_ref()) else { continue };
+        if !launcher::set(var) {
+            continue;
+        }
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE"].iter().any(|name| std::env::var_os(name).is_some())
+        {
+            continue;
+        }
+        if let Some(i) = o.def.choices.iter().position(|c| (c.value - *value).abs() < 1e-4) {
+            o.wanted = Some(i);
+            o.env = None;
+            launcher::took(var);
         }
     }
     if larp_gpu::tonemap::vignette_off()

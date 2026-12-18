@@ -39,7 +39,8 @@ use super::{Painter, Panel, Place, SLOTS, Tone};
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_OPLITE_UI").is_ok_and(|v| v.trim() == "1");
+        // The GDI-drawn look is retired: the egui interface (`ours::menu`) is the only one.
+        let on = false;
         if on {
             tracing::info!(
                 "overlay: the oplite interface in place of the default one (LARP_OPLITE_UI=1): its F10 menu look, its F9 panel, \

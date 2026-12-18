@@ -521,7 +521,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         &mut out,
         format_args!(
             "flight recorder dump: present_id={} reason={} frames={} suppressed={}\n\
-             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg\n",
+             present_id,gap_ms,pre_submit_ms,phases_ms,first_task_ms,submits,max_submit_ms,present_ms,pso_ms,bink_ms,tex_drain_ms,rt_compact,draws,fg,rt_built,rt_decoded,tex_made,rt_cpu_ms\n",
             batch.trigger_present_id,
             batch.reason.label(),
             batch.len,
@@ -550,7 +550,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{}\n",
+                "{},{:.2},{:.2},{:.2},{:.2},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{}\n",
                 f.present_id,
                 gap_ms,
                 pre_ms,
@@ -565,6 +565,7 @@ pub fn format_dump(batch: &DumpBatch) -> String {
                 f.rt_compact_count,
                 f.draws,
                 format_fg_state(f.fg_state),
+                format_extra(f.present_id),
             ),
         );
     }
@@ -686,6 +687,43 @@ impl ActiveFrame {
 }
 
 static ACTIVE: ActiveFrame = ActiveFrame::new();
+
+/// What a frame made beside its record, kept apart from the ring: the ray-tracing structures the title had built
+/// or rehydrated in it, the index buffers decoded for them, the textures made, and the time inside the builder's
+/// hooks (all threads together). One slot a frame, by `present_id`; a slot holds the id beside the counts, so a
+/// dump written late reads none rather than another frame's.
+static EXTRA_ID: [AtomicU64; RING_LEN] = [const { AtomicU64::new(0) }; RING_LEN];
+static EXTRA: [AtomicU64; RING_LEN] = [const { AtomicU64::new(0) }; RING_LEN];
+/// The counts of the frame being made, set by the presenting thread right before [`on_present_end`].
+static EXTRA_NOW: AtomicU64 = AtomicU64::new(0);
+/// Microseconds inside the ray-tracing builder's hooks in the frame being made.
+static RT_HOOK_US: AtomicU64 = AtomicU64::new(0);
+
+/// Adds time spent inside one of the ray-tracing builder's hooks (build, rehydrate, copy) to the frame being made.
+#[inline]
+pub fn add_rt_hook_us(us: u64) {
+    if us != 0 {
+        RT_HOOK_US.fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// The frame's counts for the dump's last four columns: structures built or rehydrated, index buffers decoded,
+/// textures made. Called right before [`on_present_end`].
+#[inline]
+pub fn set_frame_work(rt_built: u64, rt_decoded: u64, tex_made: u64) {
+    let c = |v: u64| v.min(0xffff);
+    EXTRA_NOW.store(c(rt_built) | c(rt_decoded) << 16 | c(tex_made) << 32, Ordering::Relaxed);
+}
+
+/// The last four columns of a dump's row for the frame `present_id`; -1 each where its slot holds another frame.
+fn format_extra(present_id: u64) -> String {
+    let slot = present_id as usize & RING_MASK;
+    let v = EXTRA[slot].load(Ordering::Relaxed);
+    if EXTRA_ID[slot].load(Ordering::Relaxed) != present_id {
+        return "-1,-1,-1,-1.00".to_owned();
+    }
+    format!("{},{},{},{:.2}", v & 0xffff, v >> 16 & 0xffff, v >> 32 & 0xffff, (v >> 48) as f64 / 10.0)
+}
 static RING: LockFreeFlightRing = LockFreeFlightRing::new();
 
 // Always-on lightweight hitch counters (zero alloc, relaxed atomics).
@@ -823,6 +861,14 @@ pub fn on_present_end(now: u64, draws: u64, pso_wait_us: u64, rt_compact_count: 
     let tex_drain_us = ACTIVE.tex_drain_us.swap(0, Ordering::Relaxed);
     let submits = ACTIVE.submits.swap(0, Ordering::Relaxed);
     let max_submit_us = ACTIVE.max_submit_us.swap(0, Ordering::Relaxed);
+    {
+        // Tenths of a millisecond in the top 16 bits.
+        let hook = (RT_HOOK_US.swap(0, Ordering::Relaxed) / 100).min(0xffff);
+        let slot = present_id as usize & RING_MASK;
+        EXTRA_ID[slot].store(0, Ordering::Relaxed);
+        EXTRA[slot].store(EXTRA_NOW.swap(0, Ordering::Relaxed) & 0xffff_ffff_ffff | hook << 48, Ordering::Relaxed);
+        EXTRA_ID[slot].store(present_id, Ordering::Relaxed);
+    }
 
     let frame = FlightFrame {
         present_id,

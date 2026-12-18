@@ -37,7 +37,7 @@ if (-not (Test-Path $title -PathType Leaf)) { throw "no game at ${title}: choose
 
 # options.ini: `key = value` lines. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default'; warm_up = 'used'; mfg_unlocker = 'off'; resolution = 'default'; display_mode = 'window'; monitor = 'main'; priority = 'high'; ds_triggers = 'auto'; ds_lightbar = 'default'; cache_dir = 'default'; data_dir = 'default'; fresh_save = 'off'; dlss_dir = 'none'; fsr_dir = 'none'; streamline_dir = 'none' }
+$opt = @{ frame_rate = '60'; stream_budget = 'default'; warm_up = 'used'; mfg_unlocker = 'off'; resolution = 'default'; display_mode = 'window'; monitor = 'main'; priority = 'high'; ds_triggers = 'auto'; ds_lightbar = 'default'; cache_dir = 'default'; data_dir = 'default'; fresh_save = 'off'; dlss_dir = 'bin\dlss'; fsr_dir = 'bin\fsr'; streamline_dir = 'bin\streamline' }
 
 # The other options: each key's default, its values, and the switches a value sets (a value with none
 # leaves the program's own or the F10 menu's choice).
@@ -173,23 +173,52 @@ if ($opt['cache_dir'] -ne 'default') {
     } catch { Write-Host "cache: $shared cannot be written; larp's own folder is used" }
 }
 if ($opt['data_dir'] -ne 'default') { $env:LARP_DATA_DIR = $opt['data_dir'] }
-if ($opt['dlss_dir'] -notin 'none', 'default') { $env:LARP_DLSS_PATH = $opt['dlss_dir'] }
-if ($opt['fsr_dir'] -notin 'none', 'default') { $env:LARP_FSR_PATH = $opt['fsr_dir'] }
-# NVIDIA Streamline's folder (sl.interposer.dll): for Skodar and Streamline frame generation. Without it they look in
-# streamline beside larp.exe.
-if ($opt['streamline_dir'] -notin 'none', 'default') {
-    if (-not (Test-Path (Join-Path $opt['streamline_dir'] 'sl.interposer.dll'))) { Write-Host "streamline_dir: no sl.interposer.dll in $($opt['streamline_dir'])" }
-    $env:LARP_STREAMLINE_DIR = $opt['streamline_dir']
-    $env:LARP_SKODAR_PATH = $opt['streamline_dir']
+# The upscalers' and NVIDIA Streamline's folders: by default the ones a release ships (bin\dlss, bin\fsr,
+# bin\streamline). A folder that is not there sets nothing (larp then looks in dlss, fsr and streamline beside
+# larp.exe), and says so unless it is the default (a source tree has none).
+function Lib-Folder([string]$key) {
+    if ($opt[$key] -in 'none', 'default') { return $null }
+    if (Test-Path $opt[$key] -PathType Container) { return $opt[$key] }
+    if ($opt[$key] -ne (Join-Path $here "bin\$($key -replace '_dir$', '')")) { Write-Host "${key}: no folder $($opt[$key]); larp looks beside larp.exe" }
+    return $null
+}
+$dlssDir = Lib-Folder 'dlss_dir'
+if ($dlssDir) { $env:LARP_DLSS_PATH = $dlssDir }
+$fsrDir = Lib-Folder 'fsr_dir'
+if ($fsrDir) { $env:LARP_FSR_PATH = $fsrDir }
+# NVIDIA Streamline's folder (sl.interposer.dll): for Skodar and Streamline frame generation.
+$slDir = Lib-Folder 'streamline_dir'
+if ($slDir) {
+    if (-not (Test-Path (Join-Path $slDir 'sl.interposer.dll'))) { Write-Host "streamline_dir: no sl.interposer.dll in $slDir" }
+    $env:LARP_STREAMLINE_DIR = $slDir
+    $env:LARP_SKODAR_PATH = $slDir
+}
+# What the F10 menu may still change: the switches set above from the play set and options.ini that an option
+# stands for, each with its option's key and words (option word > switch word). The game starts from them, the
+# menu changes them, and a change is written back to options.ini. A switch env.ini sets below is taken out of
+# the list: that one is fixed.
+$soft = [ordered]@{}
+$soft['LARP_FRAME_RATE'] = 'LARP_FRAME_RATE=frame_rate=' + ((@(20..144) + 'unlimited' | ForEach-Object { "$_>$_" }) -join '|')
+if ($opt['resolution'] -ne 'default') { $soft['LARP_RESOLUTION'] = 'LARP_RESOLUTION=resolution=*' }
+foreach ($k in $extra.Keys) {
+    # An option of one switch, set now (by the option's own word, or by the play set under the option's default).
+    $names = @($extra[$k].sets.Values | Where-Object { $_.Count -eq 2 } | ForEach-Object { $_[0] } | Sort-Object -Unique)
+    if ($names.Count -ne 1 -or $names[0].StartsWith('+') -or -not (Test-Path "env:$($names[0])")) { continue }
+    $words = foreach ($v in $extra[$k].values) {
+        $s = $extra[$k].sets[$v]
+        if (-not $s) { "$v>" } elseif ($s.Count -eq 2) { "$v>$($s[1])" }
+    }
+    $soft[$names[0]] = "$($names[0])=$k=" + ($words -join '|')
 }
 # 3. env.ini: free LARP_ lines, last.
 $envIni = Join-Path $here 'env.ini'
 $own = 0
 if (Test-Path $envIni) {
     foreach ($line in Get-Content $envIni) {
-        if ($line -match '^\s*(LARP_[A-Z0-9_]+)\s*=\s*(.*?)\s*$') { Set-Switch $matches[1] $matches[2]; $own++ }
+        if ($line -match '^\s*(LARP_[A-Z0-9_]+)\s*=\s*(.*?)\s*$') { Set-Switch $matches[1] $matches[2]; $soft.Remove($matches[1]); $own++ }
     }
 }
+if ($soft.Count) { $env:LARP_LAUNCHER_SET = $soft.Values -join ';'; $env:LARP_OPTIONS_INI = $ini }
 
 # fresh_save: a save folder (with 7952987A\saves in it) whose saves are put back into
 # the data folder before every launch, so each run starts from the same save, never one played forward (the game's

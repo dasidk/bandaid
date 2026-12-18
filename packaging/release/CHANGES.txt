@@ -1,3 +1,39 @@
+Bandaid 0.0.4
+
+What changed since 0.0.3
+  - Picture: the blurred, smeared picture some output sizes gave is fixed (seen at 3440x1440 with DLSS Quality,
+    in cutscenes). A texture the game's compute shaders had just written was cleared again before it was read.
+    Which textures that hit changed with the render size, so other sizes may have shown lighter faults of the
+    same kind. LARP_DISCARD_READ_KEEP=0 in env.ini gives the old behaviour.
+  - Smoother frames: play-set.txt now has LARP_BEHIND=0. The thread that sent the game's frames to the card let
+    the game run a frame ahead, and where the card set the frame rate two frames then came out back to back
+    (a long frame, then a very short one), which shows as a jerk when the camera turns. The frame rate
+    measured the same with it off.
+  - F10 menu: what the launcher and the play set start the game with (resolution, frame-rate cap, upscaler and
+    its mode, DLSS preset and the like) is no longer locked. The menu changes it, and a change is written back
+    to options.ini, so the launcher shows it and the next start begins from it. The resolution still takes
+    effect at the next start (the game makes its window once). A switch written by hand in env.ini stays fixed.
+  - Resolutions: 2560x1080 and 3840x1600 are taken (they started at the default size before).
+  - Launcher: the DLSS, FSR and Streamline folders are set by default to the ones in this package (bin\dlss,
+    bin\fsr, bin\streamline). "Data folder" is now "Game save folder". The resolution list holds only sizes the
+    game takes: 1600x900 is gone, 1664x936, 3840x1600 and 5120x2160 are new.
+  - options.ini: dlss_preset = k.
+  - F10 menu: Chinese, Japanese, Korean and other letters the menu's own fonts lack are drawn with the font
+    Windows has for them.
+  - HDR: the F11 screenshot code is renewed (the frame as shown as a .jxr with an SDR .png beside it, and the
+    two calibration shots).
+  - For finding slow frames: the flight recorder (LARP_FLIGHT_RECORDER) also lists, frame by frame, the
+    ray-tracing structures built, the index buffers decoded for them, the textures made and the time inside the
+    builder. LARP_RT_HOST=0 runs as a card without ray tracing does.
+
+Known
+  - 2560x1080 starts at that size and renders (DLSS from 1712x720); its pause menu showed a narrow black strip
+    at each side. It was not played through, and 3840x1600 was not run. NVIDIA's frame generation and Skodar
+    were not run (they need a card that has them); FSR's 2x and the built-in generator's 3x start and make
+    their pictures.
+  - The fix for the smeared picture was checked in the cutscene that showed it, not across the open world.
+
+
 Bandaid 0.0.3
 
 What changed since 0.0.2
@@ -17,6 +53,8 @@ What changed since 0.0.2
     frame generation the shown rate, and after it the rate the game makes), the game's share of the processor,
     the longer of the game's update and render in ms, and how busy the card is. An amber mark appears
     after the processor's figures while Windows reports a power or heat limit on the processor.
+  - HDR: the F10 menu, the F9 panel and counter, the F8 window and the pipelines strip are drawn on HDR10
+    output too (they used to fall back to the old text panel there). The old text panel is gone.
 
 Known
   - The plain multiply is not what the console computes where one factor is zero and the other infinite or NaN.

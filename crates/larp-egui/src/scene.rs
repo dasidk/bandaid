@@ -171,6 +171,9 @@ impl Scene {
     pub(crate) fn new_linear(linear: bool) -> Scene {
         let ctx = egui::Context::default();
         let faces = theme::load_fonts(&ctx);
+        // Letters the faces lack (Chinese and the like), from the installed font Windows uses for them.
+        #[cfg(windows)]
+        ctx.set_font_providers(vec![crate::fallback::provider()]);
         ctx.options_mut(|o| {
             // No egui window, no warnings of its own drawn over the game.
             o.warn_on_id_clash = false;
@@ -197,6 +200,12 @@ impl Scene {
     }
 
     pub(crate) fn frame(&mut self, inputs: &Inputs<'_>) -> Step {
+        // Another language: the letters found for the old one are forgotten (Chinese's two forms differ).
+        #[cfg(windows)]
+        if crate::fallback::take_changed() {
+            self.ctx.set_font_providers(vec![crate::fallback::provider()]);
+            self.stale = true;
+        }
         let now = inputs.now;
         let dt = self.last_now.map_or(1.0 / 60.0, |t| (now - t).clamp(0.001, 1.0 / 30.0)) as f32;
         self.last_now = Some(now);

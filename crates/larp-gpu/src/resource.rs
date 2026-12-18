@@ -1421,6 +1421,9 @@ pub(crate) struct HostTexture {
     /// or committed with memory of its own (e.g., 16-32 GB GPUs with
     /// `LARP_ALIAS_SHARE=0`).
     in_alias_pool: bool,
+    /// The title took it into unordered access at least once: its shaders write it
+    /// (`crate::barriers`, `LARP_DISCARD_READ_KEEP`).
+    shader_written: std::sync::atomic::AtomicBool,
     /// `LARP_S3_FAST_CLEAR=1`: made able to be a render target though the title asked for unordered access only
     /// (`s3_upgrade_alias_pool_desc`): still a texture of unordered access only to the zeroing rule
     /// (`crate::barriers` `should_zero_on_discard`), which is zeroed by a clear now in place of a copy.
@@ -2323,6 +2326,7 @@ impl HostTexture {
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             pooled: crate::poolheap::pooled(&texture),
             in_alias_pool: false,
+            shader_written: std::sync::atomic::AtomicBool::new(false),
             s3_upgraded_rtv: false,
             format,
             samples: desc.SampleDesc.Count,
@@ -2382,6 +2386,19 @@ impl HostTexture {
     /// sharing is off on 16-32 GB GPUs).
     pub(crate) fn in_alias_pool(&self) -> bool {
         self.pooled || self.in_alias_pool
+    }
+
+    /// The title takes this texture into unordered access: its shaders write it.
+    pub(crate) fn note_shader_written(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.shader_written.load(Relaxed) {
+            self.shader_written.store(true, Relaxed);
+        }
+    }
+
+    /// Whether the title took this texture into unordered access before ([`Self::note_shader_written`]).
+    pub(crate) fn shader_written(&self) -> bool {
+        self.shader_written.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether it was made able to be a render target for `LARP_S3_FAST_CLEAR` ([`HostTexture::s3_upgraded_rtv`]).

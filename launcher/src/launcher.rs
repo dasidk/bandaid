@@ -9,11 +9,12 @@ use std::time::Instant;
 use crate::ini;
 use crate::sys;
 
-pub const RESOLUTIONS: [&str; 9] =
-    ["default", "1280x720", "1600x900", "1920x1080", "2560x1080", "2560x1440", "3440x1440", "5120x1440", "3840x2160"];
+pub const RESOLUTIONS: [&str; 11] = [
+    "default", "1280x720", "1664x936", "1920x1080", "2560x1080", "2560x1440", "3440x1440", "3840x1600", "5120x1440", "3840x2160", "5120x2160",
+];
 pub const BUDGETS: [&str; 10] = ["default", "1000", "1500", "2000", "2500", "3000", "3500", "4000", "5000", "6000"];
 pub const FOLDER_KEYS: [&str; 6] = ["cache_dir", "data_dir", "dlss_dir", "fsr_dir", "streamline_dir", "fresh_save"];
-pub const FOLDER_LABELS: [&str; 6] = ["Cache folder", "Data folder", "DLSS folder", "FSR folder", "Streamline folder", "Fresh save"];
+pub const FOLDER_LABELS: [&str; 6] = ["Cache folder", "Game save folder", "DLSS folder", "FSR folder", "Streamline folder", "Fresh save"];
 
 /// The presets the PRESETS page loads, by file name in `presets\` (launcher presets,
 /// GPL-3.0-or-later, and ours), then the three slots the launcher saves into.
@@ -774,7 +775,8 @@ impl Launcher {
             return match i {
                 0 => Some(local.join("cache")),
                 1 => Some(local.join("data")),
-                _ => None,
+                // A library row at its default: the folder a release ships (none for the words).
+                _ => Some(ini::default_of(key)).filter(|d| now.eq_ignore_ascii_case(d) && d.contains('\\')).map(|d| self.paths.root.join(d)),
             };
         }
         let p = PathBuf::from(&now);
@@ -833,7 +835,7 @@ impl Launcher {
                 a.to_string_lossy().to_lowercase().starts_with(&b.to_string_lossy().to_lowercase())
             };
             if inside(&dir, &self.paths.root) {
-                self.set_note("The cache and data folders may not be inside the launcher's folder.", Tone::Fixed);
+                self.set_note("The cache and game save folders may not be inside the launcher's folder.", Tone::Fixed);
                 return;
             }
         }
@@ -1218,7 +1220,8 @@ impl Launcher {
                 let key = FOLDER_KEYS[i];
                 let now = self.ini.get(key);
                 let word = Self::is_word(key, &now);
-                let shown = if word { capital(&now) } else { short(&now, 48) };
+                // A library row's default is a folder of the release: shown as it is.
+                let shown = if word && !now.contains('\\') { capital(&now) } else { short(&now, 48) };
                 // Relative: under the launcher's folder, as launch.ps1 reads it.
                 let missing = !word && !self.under_root(&now).is_dir();
                 let no_saves = i == 5 && !word && !missing && !self.under_root(&now).join("7952987A").join("saves").is_dir();
@@ -1229,7 +1232,7 @@ impl Launcher {
                 } else if no_saves {
                     ("No 7952987A\\saves in that folder: launch.ps1 refuses it.".to_owned(), Tone::Fixed, true)
                 } else if shared_data {
-                    ("Needs a Data folder of its own: launch.ps1 refuses it with the default one.".to_owned(), Tone::Fixed, true)
+                    ("Needs a Game save folder of its own: launch.ps1 refuses it with the default one.".to_owned(), Tone::Fixed, true)
                 } else {
                     (later.to_owned(), Tone::Later, false)
                 };

@@ -46,7 +46,7 @@ pub(crate) unsafe fn install_spin_and_recomp(hash: &str, base: usize, size: usiz
 }
 
 fn is_native_ultrawide(res: (u32, u32)) -> bool {
-    matches!(res, (3440, 1440) | (5120, 1440) | (5120, 2160))
+    matches!(res, (2560, 1080) | (3440, 1440) | (3840, 1600) | (5120, 1440) | (5120, 2160))
 }
 
 pub fn run(
@@ -973,10 +973,10 @@ mod output_tests {
 
     #[test]
     fn native_ultrawide_output_routing() {
-        for size in [(3440, 1440), (5120, 1440), (5120, 2160)] {
+        for size in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)] {
             assert!(is_native_ultrawide(size), "{size:?}");
         }
-        for size in [(3840, 2160), (2560, 1440)] {
+        for size in [(3840, 2160), (2560, 1440), (2560, 1600)] {
             assert!(!is_native_ultrawide(size), "{size:?}");
         }
     }

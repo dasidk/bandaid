@@ -1607,6 +1607,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
+    // A setting that started at the launcher's value goes back into the launcher's options file too.
+    let saved = match def.env.and_then(|var| super::launcher::changed(var, to.map(|i| (def.choices[i].text, def.choices[i].value)))) {
+        Some(also) => format!("{saved}; {also}"),
+        None => saved,
+    };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {

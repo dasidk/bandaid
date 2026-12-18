@@ -81,27 +81,8 @@ fn drawer() {
         perf::refresh();
         // Its panel, `LARP_OVERLAY_OURS=1`; nothing is due without the switch.
         ours::refresh();
-        let v = LAST_OUTPUT.load(Ordering::Relaxed);
-        let Some(host) = crate::host::host() else { continue };
-        if v == 0 {
-            continue;
-        }
-        let (width, height, format) = ((v & 0xFFFF) as u32, (v >> 16 & 0xFFFF) as u32, (v >> 32) as i32);
-        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format);
-        for place in [Place::Corner, Place::Top] {
-            // `LARP_OVERLAY_OURS=1` with `LARP_MENU=egui`: its panel is drawn with egui at the present,
-            // `ours::menu`.
-            if place == Place::Corner && ours::menu::takes_corner(format) {
-                continue;
-            }
-            // `LARP_MENU_LOOK=oplite`: the pipelines' progress is drawn as a pill with egui instead.
-            if place == Place::Top && ours::menu::takes_top(format) {
-                continue;
-            }
-            if SLOTS[place as usize].shown.load(Ordering::Acquire) {
-                copy::prepare(host, format, width, height, place);
-            }
-        }
+        // (The corner panel and the pipelines' progress are drawn with egui at the present, `ours::menu`, never as
+        // text panels: nothing to prepare for them here.)
     }
 }
 
@@ -1215,12 +1196,9 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            // `LARP_OVERLAY_OURS=1` with `LARP_MENU=egui`: its panel in the corner is drawn in the menu's
-            // style instead, `super::ours::menu`.
-            .filter(|&&place| !(place == Place::Corner && super::ours::menu::takes_corner(format)))
-            // `LARP_MENU_LOOK=oplite`: the pipelines' progress at the top is drawn as a pill with egui instead,
-            // `super::ours::menu::takes_top`.
-            .filter(|&&place| !(place == Place::Top && super::ours::menu::takes_top(format)))
+            // The interface is drawn with egui only (`super::ours::menu`): the old text and painted panels (the
+            // corner's, the top's and the menu's in the middle) are never drawn.
+            .filter(|_| false)
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)

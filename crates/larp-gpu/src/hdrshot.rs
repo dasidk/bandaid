@@ -30,18 +30,65 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const SCALE: f32 = 100.0;
 /// The widest a saved shot is (it is shrunk by a whole factor to fit).
 const MAX_WIDTH: u32 = 1280;
-/// Frames a shot waits for its marked frames before it gives up.
-const PATIENCE: u32 = 90;
+/// Frames a shot waits for its marked frames before falling back to a direct HUD-less capture.
+const PATIENCE: u32 = 30;
 
-/// 0 none, 3 the frame as shown wanted (the screenshot), then 1 the ungraded scene, 2 the graded one.
+/// 0 none, 3 the frame as shown wanted (the screenshot), 1 the ungraded marked scene,
+/// 2 the graded marked scene, 4 a direct unmarked HDR10 HUD-less calibration capture.
 static STAGE: AtomicU8 = AtomicU8::new(0);
 static WAITED: AtomicU32 = AtomicU32::new(0);
 /// The ungraded scene, read (width, height, RGB).
 static FIRST: Mutex<Option<(u32, u32, Vec<f32>)>> = Mutex::new(None);
+/// Fallback HUD-less HDR10 frame captured while waiting for a shader marker (#94),
+/// saved if the active composite variant does not emit the calibration marker.
+static FALLBACK: Mutex<Option<(u32, u32, Vec<f32>)>> = Mutex::new(None);
 
-/// The folder shots go to: `LARP_HDR_SHOTS` (the launcher's `hdrcalibration`).
+fn non_empty_path(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let v = v?;
+    if v.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(v))
+    }
+}
+
+/// Resolves the calibration folder from `LARP_HDR_SHOTS`, falling back to
+/// `<LARP_SCREENSHOTS>/../hdrcalibration` when `LARP_HDR_SHOTS` is unset or empty (#94).
+fn folder_from(
+    hdr_shots: Option<std::ffi::OsString>,
+    shots: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    non_empty_path(hdr_shots).or_else(|| {
+        non_empty_path(shots)?
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("hdrcalibration"))
+    })
+}
+
+/// The folder shots go to: `LARP_HDR_SHOTS` (the launcher's `hdrcalibration`),
+/// or `<LARP_SCREENSHOTS>/../hdrcalibration` if unset.
 fn folder() -> Option<std::path::PathBuf> {
-    std::env::var_os("LARP_HDR_SHOTS").map(std::path::PathBuf::from)
+    folder_from(std::env::var_os("LARP_HDR_SHOTS"), std::env::var_os("LARP_SCREENSHOTS"))
+}
+
+/// Whether `format` is an HDR10 10:10:10:2 texture (accepting `TYPELESS`, which
+/// title HUD-less render targets commonly carry before swap-chain view aliasing, #94).
+fn is_hdr10_format(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS)
+}
+
+/// Whether `format` is an 8-bit SDR RGBA/BGRA texture (including `TYPELESS`).
+fn is_sdr8_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+    )
 }
 
 /// The shot key: an HDR screenshot over the next frames.
@@ -51,27 +98,69 @@ pub fn key() {
     }
     WAITED.store(0, Relaxed);
     *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     STAGE.store(3, Relaxed);
 }
 
-/// After the screenshot: the calibration's two frames, where the tone mapping runs.
+/// After the screenshot: arm the calibration capture whenever HDR or tone mapping
+/// is active and a calibration folder can be resolved (#94).
 fn calibration_next() {
-    if crate::tonemap::wanted() && folder().is_some() {
+    let tonemap = crate::tonemap::wanted();
+    let hdr = crate::hdr::hdr_active();
+    let dir = folder();
+    if dir.is_none() {
+        STAGE.store(0, Relaxed);
+        if tonemap || hdr {
+            tracing::warn!(
+                tonemap,
+                hdr,
+                "HDR calibration screenshot: skipped; neither LARP_HDR_SHOTS nor LARP_SCREENSHOTS is set"
+            );
+        }
+        return;
+    }
+    if tonemap {
         STAGE.store(1, Relaxed);
-        tracing::info!("HDR screenshot: the scene for the launcher's calibration (two frames flash)");
+        tracing::info!("HDR screenshot: capturing scene for the launcher's HDR calibration (two frames flash)");
+    } else if hdr {
+        STAGE.store(4, Relaxed);
+        tracing::info!("HDR screenshot: capturing direct HUD-less HDR10 frame for the launcher's HDR calibration");
     } else {
         STAGE.store(0, Relaxed);
     }
 }
 
-/// Whether the present reads the frame as shown back (the screenshot).
-pub(crate) fn final_wanted() -> bool {
-    STAGE.load(Relaxed) == 3
+/// One present's read-back decision, taken once before its list is chosen: a shot or a bug bundle
+/// asked for after it waits for the next present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// The present reads back at once, on a list waited for, never on one sent ahead.
+    pub(crate) now: bool,
+    /// The picture before the planes, for the calibration's scene.
+    pub(crate) scene: bool,
+    /// The frame as shown, for the screenshot.
+    pub(crate) shot: bool,
+    /// The bug bundle request the frame as shown is read for; 0 for none.
+    pub(crate) bundle_gen: u64,
 }
 
-/// Whether the present reads the picture before the planes back (the calibration's scene).
-pub(crate) fn calibrating() -> bool {
-    matches!(STAGE.load(Relaxed), 1 | 2)
+impl Reads {
+    /// Whether the frame as shown is read back.
+    pub(crate) fn shown(self) -> bool {
+        self.shot || self.bundle_gen != 0
+    }
+}
+
+/// The read-back decision for a present at shot step `stage`, `wanted` when the frame is saved or
+/// listed; a present while `arm` is armed counts against it.
+pub(crate) fn decide(stage: u8, wanted: bool, arm: &crate::bug_bundle::Arm) -> Reads {
+    let bundle_gen = arm.wants();
+    Reads { now: wanted || stage != 0 || bundle_gen != 0, scene: matches!(stage, 1 | 2 | 4), shot: stage == 3, bundle_gen }
+}
+
+/// This present's read-back decision, `wanted` when the frame is saved or listed.
+pub(crate) fn reads(wanted: bool) -> Reads {
+    decide(STAGE.load(Relaxed), wanted, &crate::bug_bundle::ARM)
 }
 
 /// The tone mapper the replacement draws with while a shot is taken.
@@ -81,11 +170,6 @@ pub(crate) fn tone_mapper() -> Option<f32> {
         2 => Some(11.0),
         _ => None,
     }
-}
-
-/// Whether the present reads its picture back for a shot.
-pub(crate) fn reading() -> bool {
-    STAGE.load(Relaxed) != 0
 }
 
 fn pq_to_nits(v: f32) -> f32 {
@@ -105,80 +189,141 @@ const BT2020_TO_AP1: [[f32; 3]; 3] = [
     [0.004_797, 0.024_530, 0.970_673],
 ];
 
-fn to_scene(word: u32) -> [f32; 3] {
+fn to_scene_scaled(word: u32, scale: f32) -> [f32; 3] {
     let c = [word & 0x3ff, (word >> 10) & 0x3ff, (word >> 20) & 0x3ff].map(|v| pq_to_nits(v as f32 / 1023.0));
-    BT2020_TO_AP1.map(|row| (row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) / SCALE)
+    let inv = 1.0 / scale.max(1.0);
+    BT2020_TO_AP1.map(|row| (row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) * inv)
+}
+
+fn to_scene(word: u32) -> [f32; 3] {
+    to_scene_scaled(word, SCALE)
+}
+
+fn downsample_hdr10(
+    rows: &[u8],
+    width: u32,
+    height: u32,
+    pitch: usize,
+    scale: f32,
+    mask_corner: bool,
+) -> (u32, u32, Vec<f32>) {
+    let word = |x: u32, y: u32| {
+        let at = y as usize * pitch + x as usize * 4;
+        u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
+    };
+    let k = width.div_ceil(MAX_WIDTH).max(1);
+    let (w, h) = (width / k, height / k);
+    let mut out = Vec::with_capacity((w * h * 3) as usize);
+    let fallback_corner = width > 4 && height > 4;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0f32; 3];
+            for dy in 0..k {
+                for dx in 0..k {
+                    let (px, py) = (x * k + dx, y * k + dy);
+                    let sample = if mask_corner && fallback_corner && px < 4 && py < 4 {
+                        word(4, 4)
+                    } else {
+                        word(px, py)
+                    };
+                    let c = to_scene_scaled(sample, scale);
+                    for i in 0..3 {
+                        sum[i] += c[i];
+                    }
+                }
+            }
+            out.extend(sum.map(|s| s / (k * k) as f32));
+        }
+    }
+    (w, h, out)
+}
+
+pub(crate) fn active_hdr_nits() -> (f32, f32) {
+    let values = crate::tonemap::constants();
+    let game_nits = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
+    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(game_nits);
+    (game_nits, peak)
 }
 
 /// Takes the picture read back at a present (the copy done), if a shot waits for it.
+#[inline(never)]
 pub(crate) fn take(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
     let stage = STAGE.load(Relaxed);
-    if !matches!(stage, 1 | 2) {
-        return;
-    }
-    if WAITED.fetch_add(1, Relaxed) > PATIENCE {
-        STAGE.store(0, Relaxed);
-        tracing::warn!("HDR screenshot: not taken; the tone mapping did not draw the scene (a menu or a loading screen?)");
+    if !matches!(stage, 1 | 2 | 4) {
         return;
     }
     let f = footprint.Footprint;
-    if f.Format != DXGI_FORMAT_R10G10B10A2_UNORM {
+    if !is_hdr10_format(f.Format) {
         STAGE.store(0, Relaxed);
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::warn!(format = f.Format.0, "HDR screenshot: not taken; the picture is not HDR10");
         return;
     }
+    let (game_nits, peak) = active_hdr_nits();
+    if stage != 4 && WAITED.fetch_add(1, Relaxed) > PATIENCE {
+        STAGE.store(0, Relaxed);
+        *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(fb) = FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            tracing::info!(
+                "HDR screenshot: shader calibration marker not seen after {PATIENCE} frames; saving direct HUD-less HDR10 fallback (#94)"
+            );
+            std::thread::spawn(move || save(fb.clone(), fb, game_nits, peak));
+        } else {
+            tracing::warn!("HDR screenshot: not taken; the tone mapping did not draw the scene (a menu or a loading screen?)");
+        }
+        return;
+    }
     let mut data = std::ptr::null_mut();
+    let need_fallback = stage == 1 && FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).is_none();
     // SAFETY: the copy finished (the present's list is waited for when read back); the mapping spans the
     // footprint's rows.
-    let image = unsafe {
+    let (image, fallback) = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
-        let word = |x: u32, y: u32| {
-            let at = y as usize * pitch + x as usize * 4;
-            u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
-        };
-        // The marker: red for the ungraded scene, blue for the graded (some 1,000 nits).
-        let m = to_scene(word(1, 1));
-        let marked = if stage == 1 { m[0] > 5.0 && m[2] < 1.0 } else { m[2] > 5.0 && m[0] < 1.0 };
-        let image = marked.then(|| {
-            let k = f.Width.div_ceil(MAX_WIDTH).max(1);
-            let (w, h) = (f.Width / k, f.Height / k);
-            let mut out = Vec::with_capacity((w * h * 3) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let mut sum = [0.0f32; 3];
-                    for dy in 0..k {
-                        for dx in 0..k {
-                            let (px, py) = (x * k + dx, y * k + dy);
-                            // The marker's corner takes its neighbours' colour.
-                            let c = to_scene(if px < 4 && py < 4 { word(4, 4) } else { word(px, py) });
-                            for i in 0..3 {
-                                sum[i] += c[i];
-                            }
-                        }
-                    }
-                    out.extend(sum.map(|s| s / (k * k) as f32));
-                }
+        let result = if stage == 4 {
+            (Some(downsample_hdr10(rows, f.Width, f.Height, pitch, game_nits, false)), None)
+        } else {
+            let marker_word = if f.Width > 1 && f.Height > 1 {
+                let at = pitch + 4;
+                u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
+            } else {
+                0
+            };
+            // The marker: red for the ungraded scene, blue for the graded (some 1,000 nits).
+            let m = to_scene(marker_word);
+            let marked = if stage == 1 { m[0] > 5.0 && m[2] < 1.0 } else { m[2] > 5.0 && m[0] < 1.0 };
+            if marked {
+                (Some(downsample_hdr10(rows, f.Width, f.Height, pitch, SCALE, true)), None)
+            } else if need_fallback {
+                (None, Some(downsample_hdr10(rows, f.Width, f.Height, pitch, game_nits, false)))
+            } else {
+                (None, None)
             }
-            (w, h, out)
-        });
+        };
         buffer.Unmap(0, None);
-        image
+        result
     };
+    if let Some(fb) = fallback {
+        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some(fb);
+    }
     let Some(image) = image else { return };
+    if stage == 4 {
+        STAGE.store(0, Relaxed);
+        std::thread::spawn(move || save(image.clone(), image, game_nits, peak));
+        return;
+    }
     if stage == 1 {
         *FIRST.lock().unwrap_or_else(|e| e.into_inner()) = Some(image);
         STAGE.store(2, Relaxed);
         return;
     }
     STAGE.store(0, Relaxed);
+    *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let Some(first) = FIRST.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let values = crate::tonemap::constants();
-    let game_nits = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]);
-    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]);
     std::thread::spawn(move || save(first, image, game_nits, peak));
 }
 
@@ -201,15 +346,10 @@ fn half(v: f32) -> u16 {
     (h + ((man >> 12) & 1)) as u16
 }
 
-fn save(first: (u32, u32, Vec<f32>), second: (u32, u32, Vec<f32>), game_nits: f32, peak: f32) {
-    let Some(dir) = folder() else { return };
-    if first.0 != second.0 || first.1 != second.1 {
-        tracing::warn!("HDR screenshot: not saved; the picture changed size between its frames");
-        return;
+fn encode_lhdr(first: &(u32, u32, Vec<f32>), second: &(u32, u32, Vec<f32>), game_nits: f32, peak: f32) -> Option<Vec<u8>> {
+    if first.0 != second.0 || first.1 != second.1 || first.2.len() != second.2.len() {
+        return None;
     }
-    let _ = std::fs::create_dir_all(&dir);
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let path = dir.join(format!("hdr-{secs}.lhdr"));
     let mut bytes = Vec::with_capacity(24 + first.2.len() * 4);
     bytes.extend_from_slice(b"LHDR");
     for v in [1u32, first.0, first.1] {
@@ -220,6 +360,18 @@ fn save(first: (u32, u32, Vec<f32>), second: (u32, u32, Vec<f32>), game_nits: f3
     for v in first.2.iter().chain(&second.2) {
         bytes.extend_from_slice(&half(*v).to_le_bytes());
     }
+    Some(bytes)
+}
+
+fn save(first: (u32, u32, Vec<f32>), second: (u32, u32, Vec<f32>), game_nits: f32, peak: f32) {
+    let Some(dir) = folder() else { return };
+    let Some(bytes) = encode_lhdr(&first, &second, game_nits, peak) else {
+        tracing::warn!("HDR screenshot: not saved; the picture changed size between its frames");
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = dir.join(format!("hdr-{secs}.lhdr"));
     match std::fs::write(&path, &bytes) {
         Ok(()) => tracing::info!(path = %path.display(), width = first.0, height = first.1, "HDR screenshot: saved, for the launcher's HDR calibration"),
         Err(e) => tracing::warn!(path = %path.display(), error = %e, "HDR screenshot: not saved"),
@@ -230,10 +382,10 @@ fn save(first: (u32, u32, Vec<f32>), second: (u32, u32, Vec<f32>), game_nits: f3
 
 /// The folder screenshots go to: `LARP_SCREENSHOTS` (the install's `screenshots`).
 fn shots_folder() -> Option<std::path::PathBuf> {
-    std::env::var_os("LARP_SCREENSHOTS").map(std::path::PathBuf::from)
+    non_empty_path(std::env::var_os("LARP_SCREENSHOTS"))
 }
 
-/// `larp YYYY-MM-DD HH-MM-SS` (UTC) for the file names.
+/// `larp 2026-12-09 01-02-03` (UTC) for the file names.
 fn stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
@@ -263,158 +415,10 @@ fn srgb(v: f32) -> u8 {
     (e * 255.0 + 0.5) as u8
 }
 
-/// Takes the frame as shown, read back at a present (the copy done): saved, and the calibration next.
-pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    if STAGE.load(Relaxed) != 3 {
-        return;
-    }
-    calibration_next();
-    let Some(dir) = shots_folder() else {
-        tracing::warn!("screenshot: not taken; no folder (LARP_SCREENSHOTS)");
-        return;
-    };
-    let f = footprint.Footprint;
-    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
-    let hdr = f.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let sdr8 = matches!(
-        f.Format,
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-    );
-    if !hdr && !sdr8 {
-        tracing::warn!(format = f.Format.0, "screenshot: not taken; a picture format not read");
-        return;
-    }
-    let bgr = matches!(f.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (the present's list is waited for when read back); the mapping spans the rows.
-    let rows: Vec<u8> = unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let v = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h).to_vec();
-        buffer.Unmap(0, None);
-        v
-    };
-    let values = crate::tonemap::constants();
-    let paper = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
-    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(paper);
-    let _ = std::fs::create_dir_all(&dir);
-    let base = dir.join(stamp());
-    std::thread::spawn(move || {
-        let word = |x: usize, y: usize| {
-            let at = y * pitch + x * 4;
-            u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
-        };
-        let mut png = Vec::with_capacity(w * h * 3);
-        if !hdr {
-            for y in 0..h {
-                for x in 0..w {
-                    let p = &rows[y * pitch + x * 4..][..3];
-                    if bgr { png.extend([p[2], p[1], p[0]]) } else { png.extend_from_slice(p) }
-                }
-            }
-            crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
-            return;
-        }
-        // HDR10: PQ BT.2020 to linear BT.709 nits; scRGB (1.0 = 80 nits) for the JPEG XR, and an SDR picture
-        // (the brightest channel through an extended Reinhard: paper white at half, the peak at white, hue kept).
-        let wr = peak / paper;
-        let mut scrgb = Vec::with_capacity(w * h * 8);
-        for y in 0..h {
-            for x in 0..w {
-                let v = word(x, y);
-                let c = [v & 0x3ff, (v >> 10) & 0x3ff, (v >> 20) & 0x3ff].map(|c| pq_to_nits(c as f32 / 1023.0));
-                let n = BT2020_TO_709.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]);
-                for ch in n {
-                    scrgb.extend_from_slice(&half_signed(ch / 80.0).to_le_bytes());
-                }
-                scrgb.extend_from_slice(&0x3c00u16.to_le_bytes());
-                let m = n.iter().fold(0.0f32, |a, &b| a.max(b)) / paper;
-                let k = if m > 1e-6 { (m * (1.0 + m / (wr * wr)) / (1.0 + m)) / m } else { 0.0 };
-                png.extend(n.map(|ch| srgb(ch / paper * k)));
-            }
-        }
-        crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
-        match write_jxr(&base.with_extension("jxr"), w as u32, h as u32, &scrgb) {
-            Ok(()) => tracing::info!(path = %base.with_extension("jxr").display(), "screenshot: saved in HDR (JPEG XR) and SDR (PNG)"),
-            Err(e) => tracing::warn!(error = %e, "screenshot: the HDR picture (JPEG XR) not saved; the SDR one (PNG) is"),
-        }
-    });
-}
-
-/// A half float of `v`, its sign kept (scRGB holds colours outside BT.709 as negatives).
-fn half_signed(v: f32) -> u16 {
-    if v < 0.0 { 0x8000 | half(-v) } else { half(v) }
-}
-
-/// Writes 64bpp RGBA half-float scRGB pixels as a JPEG XR file, through Windows' imaging component.
-fn write_jxr(path: &std::path::Path, w: u32, h: u32, pixels: &[u8]) -> windows::core::Result<()> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
-    // SAFETY: COM on this thread of ours; the factory's own objects; `pixels` is h rows of w * 8 bytes.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = factory.CreateStream()?;
-        stream.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()), windows::Win32::Foundation::GENERIC_WRITE.0)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatWmp, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame: Option<IWICBitmapFrameEncode> = None;
-        let mut props: Option<windows::Win32::System::Com::StructuredStorage::IPropertyBag2> = None;
-        encoder.CreateNewFrame(&mut frame, &mut props)?;
-        let frame = frame.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        frame.Initialize(props.as_ref())?;
-        frame.SetSize(w, h)?;
-        let mut format = GUID_WICPixelFormat64bppRGBAHalf;
-        frame.SetPixelFormat(&mut format)?;
-        if format != GUID_WICPixelFormat64bppRGBAHalf {
-            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
-        }
-        frame.WritePixels(h, w * 8, pixels)?;
-        frame.Commit()?;
-        encoder.Commit()?;
-    }
-    Ok(())
-}
-
-trait WideNul {
-    fn encode_wide_nul(&self) -> Vec<u16>;
-}
-impl WideNul for std::ffi::OsStr {
-    fn encode_wide_nul(&self) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        self.encode_wide().chain(Some(0)).collect()
-    }
-}
-
-// SDR pictures of a frame for its bug bundle.
+/// An HDR10 word (PQ, BT.2020) as linear BT.709 nits.
 fn hdr10_nits(word: u32) -> [f32; 3] {
     let c = [word & 0x3ff, (word >> 10) & 0x3ff, (word >> 20) & 0x3ff].map(|c| pq_to_nits(c as f32 / 1023.0));
     BT2020_TO_709.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2])
-}
-
-fn is_hdr10_format(format: DXGI_FORMAT) -> bool {
-    matches!(format, DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS)
-}
-
-fn is_sdr8_format(format: DXGI_FORMAT) -> bool {
-    matches!(
-        format,
-        DXGI_FORMAT_R8G8B8A8_UNORM
-            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-            | DXGI_FORMAT_R8G8B8A8_TYPELESS
-            | DXGI_FORMAT_B8G8R8A8_UNORM
-            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-            | DXGI_FORMAT_B8G8R8A8_TYPELESS
-    )
-}
-
-pub(crate) fn active_hdr_nits() -> (f32, f32) {
-    let values = crate::tonemap::constants();
-    let game_nits = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
-    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(game_nits);
-    (game_nits, peak)
 }
 
 /// Linear BT.709 nits tone mapped to 8-bit sRGB: the brightest channel through an extended Reinhard,
@@ -487,3 +491,175 @@ pub(crate) fn sdr_picture(
     Some((w as u32, h as u32, out))
 }
 
+/// Takes the frame as shown, read back at a present (the copy done): saved, and the calibration next.
+#[inline(never)]
+pub(crate) fn take_final(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, reads: Reads) {
+    if reads.bundle_gen != 0 {
+        crate::bug_bundle::take_frame(reads.bundle_gen, buffer, footprint);
+    }
+    if !reads.shot {
+        return;
+    }
+    calibration_next();
+    let Some(dir) = shots_folder() else {
+        tracing::warn!("screenshot: not taken; no folder (LARP_SCREENSHOTS)");
+        return;
+    };
+    let f = footprint.Footprint;
+    let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+    let hdr = is_hdr10_format(f.Format);
+    let sdr8 = is_sdr8_format(f.Format);
+    if !hdr && !sdr8 {
+        tracing::warn!(format = f.Format.0, "screenshot: not taken; a picture format not read");
+        return;
+    }
+    let bgr = is_bgr8_format(f.Format);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (the present's list is waited for when read back); the mapping spans the rows.
+    let rows: Vec<u8> = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let v = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h).to_vec();
+        buffer.Unmap(0, None);
+        v
+    };
+    let values = crate::tonemap::constants();
+    let paper = f32::from_bits(values[crate::tonemap::Field::GameNits as usize]).max(80.0);
+    let peak = f32::from_bits(values[crate::tonemap::Field::PeakNits as usize]).max(paper);
+    let _ = std::fs::create_dir_all(&dir);
+    let base = dir.join(stamp());
+    std::thread::spawn(move || {
+        let word = |x: usize, y: usize| {
+            let at = y * pitch + x * 4;
+            u32::from_le_bytes([rows[at], rows[at + 1], rows[at + 2], rows[at + 3]])
+        };
+        let mut png = Vec::with_capacity(w * h * 3);
+        if !hdr {
+            for y in 0..h {
+                for x in 0..w {
+                    let p = &rows[y * pitch + x * 4..][..3];
+                    if bgr { png.extend([p[2], p[1], p[0]]) } else { png.extend_from_slice(p) }
+                }
+            }
+            crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
+            return;
+        }
+        // HDR10: PQ BT.2020 to linear BT.709 nits; scRGB (1.0 = 80 nits) for the JPEG XR, and an SDR picture
+        // (the brightest channel through an extended Reinhard: paper white at half, the peak at white, hue kept).
+        let wr = peak / paper;
+        let mut scrgb = Vec::with_capacity(w * h * 8);
+        for y in 0..h {
+            for x in 0..w {
+                let n = hdr10_nits(word(x, y));
+                for ch in n {
+                    scrgb.extend_from_slice(&half_signed(ch / 80.0).to_le_bytes());
+                }
+                scrgb.extend_from_slice(&0x3c00u16.to_le_bytes());
+                png.extend(sdr_from_nits(n, paper, wr));
+            }
+        }
+        crate::capture::write_png(&base.with_extension("png"), w as u32, h as u32, png);
+        match write_jxr(&base.with_extension("jxr"), w as u32, h as u32, &scrgb) {
+            Ok(()) => tracing::info!(path = %base.with_extension("jxr").display(), "screenshot: saved in HDR (JPEG XR) and SDR (PNG)"),
+            Err(e) => tracing::warn!(error = %e, "screenshot: the HDR picture (JPEG XR) not saved; the SDR one (PNG) is"),
+        }
+    });
+}
+
+/// A half float of `v`, its sign kept (scRGB holds colours outside BT.709 as negatives).
+fn half_signed(v: f32) -> u16 {
+    if v < 0.0 { 0x8000 | half(-v) } else { half(v) }
+}
+
+/// Writes 64bpp RGBA half-float scRGB pixels as a JPEG XR file, through Windows' imaging component.
+fn write_jxr(path: &std::path::Path, w: u32, h: u32, pixels: &[u8]) -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    let wide: Vec<u16> = path.as_os_str().encode_wide_nul();
+    // SAFETY: COM on this thread of ours; the factory's own objects; `pixels` is h rows of w * 8 bytes.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromFilename(windows::core::PCWSTR(wide.as_ptr()), windows::Win32::Foundation::GENERIC_WRITE.0)?;
+        let encoder = factory.CreateEncoder(&GUID_ContainerFormatWmp, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame: Option<IWICBitmapFrameEncode> = None;
+        let mut props: Option<windows::Win32::System::Com::StructuredStorage::IPropertyBag2> = None;
+        encoder.CreateNewFrame(&mut frame, &mut props)?;
+        let frame = frame.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        frame.Initialize(props.as_ref())?;
+        frame.SetSize(w, h)?;
+        let mut format = GUID_WICPixelFormat64bppRGBAHalf;
+        frame.SetPixelFormat(&mut format)?;
+        if format != GUID_WICPixelFormat64bppRGBAHalf {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        frame.WritePixels(h, w * 8, pixels)?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+trait WideNul {
+    fn encode_wide_nul(&self) -> Vec<u16>;
+}
+impl WideNul for std::ffi::OsStr {
+    fn encode_wide_nul(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().chain(Some(0)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn hdr10_format_accepts_typeless_and_unorm() {
+        assert!(is_hdr10_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(is_hdr10_format(DXGI_FORMAT_R10G10B10A2_TYPELESS));
+        assert!(!is_hdr10_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_sdr8_format(DXGI_FORMAT_R8G8B8A8_TYPELESS));
+        assert!(is_sdr8_format(DXGI_FORMAT_B8G8R8A8_TYPELESS));
+    }
+
+    #[test]
+    fn calibration_folder_falls_back_to_sibling_hdrcalibration_when_unset_or_empty() {
+        let explicit = folder_from(Some(OsString::from("C:/larp/hdrcalibration")), Some(OsString::from("C:/larp/screenshots")));
+        assert_eq!(explicit, Some(PathBuf::from("C:/larp/hdrcalibration")));
+
+        let fallback = folder_from(None, Some(OsString::from("C:/larp/screenshots")));
+        assert_eq!(fallback, Some(PathBuf::from("C:/larp/hdrcalibration")));
+
+        let empty_fallback = folder_from(Some(OsString::from("   ")), Some(OsString::from("C:/larp/screenshots")));
+        assert_eq!(empty_fallback, Some(PathBuf::from("C:/larp/hdrcalibration")));
+
+        assert_eq!(folder_from(None, None), None);
+    }
+
+    #[test]
+    fn downsample_and_lhdr_encode_round_trip_paper_white() {
+        let pq_word = crate::hdr::pq_word([255, 255, 255], 203.0);
+        let mut rows = Vec::new();
+        for _ in 0..4 {
+            rows.extend_from_slice(&pq_word.to_le_bytes());
+        }
+        let img = downsample_hdr10(&rows, 2, 2, 8, 203.0, false);
+        assert_eq!((img.0, img.1), (2, 2));
+        assert_eq!(img.2.len(), 12);
+        for &c in &img.2 {
+            assert!((c - 1.0).abs() < 0.05, "expected ~1.0 AP1 paper white, got {c}");
+        }
+        let lhdr = encode_lhdr(&img, &img, 203.0, 1000.0).expect("valid lhdr");
+        assert_eq!(&lhdr[0..4], b"LHDR");
+        assert_eq!(u32::from_le_bytes(lhdr[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(lhdr[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(lhdr[12..16].try_into().unwrap()), 2);
+        assert_eq!(lhdr.len(), 24 + 2 * 2 * 3 * 2 * 2);
+    }
+}

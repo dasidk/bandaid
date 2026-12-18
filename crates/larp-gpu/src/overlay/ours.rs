@@ -39,7 +39,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_OVERLAY_OURS").is_ok_and(|v| v.trim() == "1");
+        // Always: the panel's figures feed the egui interface, the only one (`ours::menu`).
+        let on = true;
         if on {
             tracing::info!("overlay: the alternative performance panel in place of the default one (LARP_OVERLAY_OURS=1)");
         }
